@@ -1,0 +1,6 @@
+id=xnulinux_probe
+name=xnulinux Handshake Probe
+version=1.0
+versionCode=1
+author=xnulinux
+description=Explicit Execute only: local fki and xnu probe_only=1 handshake, then cleanup. No XNU entry or boot actions.

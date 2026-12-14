@@ -27,11 +27,11 @@ if [ -d /sys/module/fki ]; then		# as it was loaded: put back at the end
 fi
 
 W=$(mktemp -d) || exit 2
-loop=; peer=; fwdir=
+loop=; peer=; fwdir=; firmware=
 cleanup() {
   [ -z "$peer" ] || $S kill "$peer" 2>/dev/null
   [ -z "$loop" ] || $S losetup -d "$loop" 2>/dev/null
-  $S rm -f /lib/firmware/fki-ifacetest.bin
+  [ -z "$firmware" ] || $S rm -f /lib/firmware/fki-ifacetest.bin
   [ -z "$fwdir" ] || $S rmdir /lib/firmware 2>/dev/null
   $S rmmod fki 2>/dev/null
   [ "$was" = no ] || $S insmod "$P/fki-ko/fki.ko" $was
@@ -41,12 +41,12 @@ trap cleanup EXIT
 cp "$D/main.c" "$D/asm.S" "$D/Makefile" "$W/"; mkdir "$W/fki-ko"; cp "$P/fki-ko/fki.h" "$W/fki-ko/"
 log=$(make -s -C "$K" M="$W" KBUILD_EXTRA_SYMBOLS="$P/fki-ko/Module.symvers" modules 2>&1) && [ -e "$W/ifacetest.ko" ] ||
   { echo "$log" | grep -iE "error|\*\*\*" | head -10 >&2; echo "the test module did not build" >&2; exit 2; }
-cc -O2 -Wall -o "$W/netpeer" "$D/netpeer.c" && cc -O2 -Wall -o "$W/fpload" "$D/fpload.c" && cc -O2 -Wall -o "$W/chanpeer" "$D/chanpeer.c" ||
+cc -O2 -Wall -o "$W/netpeer" "$D/netpeer.c" && cc -O2 -Wall -o "$W/fpload" "$D/fpload.c" && cc -O2 -Wall -o "$W/insert" "$D/insert.c" && cc -O2 -Wall -o "$W/chanpeer" "$D/chanpeer.c" ||
   { echo "the helpers did not build" >&2; exit 2; }
 
 status=0; cur=none
 fail() { [ $status = 2 ] || status=1; }
-since() { $S dmesg | awk -v m="$mark" 'f { sub(/^\[[^]]*\] */, ""); print } index($0, m) { f = 1 }'; }	# the kernel log after the mark
+since() { $S dmesg | awk -v m="$mark" 'f { sub(/^\[[^]]*\] */, ""); sub(/^\[ *[CT][0-9]+\] */, ""); print } index($0, m) { f = 1 }'; }	# the kernel log after the mark
 mark() { mark="ifacetest: run $$ $RANDOM $*"; echo "$mark" | $S tee /dev/kmsg > /dev/null; }
 load() {	# fki.ko with these parameters (as it is, when it is loaded with them already)
   [ "$cur" = "$*" ] && return
@@ -56,12 +56,39 @@ load() {	# fki.ko with these parameters (as it is, when it is loaded with them a
   cur="$*"
 }
 mod() {		# the test module once: mod TEST [parameter=value...]; prints its lines
+  local gki=no
+  case $1 in
+  file|blob)
+    [ -r "$K/.config" ] || { echo "cannot read $K/.config" >&2; exit 2; }
+    grep -qx 'CONFIG_MODULE_SIG_PROTECT=y' "$K/.config" && gki=yes;;
+  esac
   mark "$1"
-  $S insmod "$W/ifacetest.ko" t="$@" 2>/dev/null		# (its init reports and returns an error: it never stays loaded)
-  out=$(since | grep '^ifacetest: ')
+  # Open inherited descriptors after sudo, which may close descriptors from its caller.
+  if [ "$gki" = yes ] && [ "$1" = file ]; then
+    $S sh -c '
+      exec 3<>"$1/file" || exit 2
+      if [ -n "$2" ]; then
+        exec 4<"$2" || exit 2
+        exec "$1/insert" "$1/ifacetest.ko" file-dev
+      fi
+      exec "$1/insert" "$1/ifacetest.ko" file
+    ' ifacetest "$W" "$loop" || { echo "the file test invocation failed" >&2; exit 2; }
+  elif [ "$gki" = yes ] && [ "$1" = blob ]; then
+    $S sh -c '
+      exec 3</lib/firmware/fki-ifacetest.bin || exit 2
+      exec "$1/insert" "$1/ifacetest.ko" blob
+    ' ifacetest "$W" || { echo "the blob test invocation failed" >&2; exit 2; }
+  else
+    $S insmod "$W/ifacetest.ko" t="$@" 2>/dev/null
+  fi		# (its init reports and returns an error: it never stays loaded)
+  local log
+  log=$(since)
+  out=$(echo "$log" | grep '^ifacetest: ')
   [ -n "$out" ] || { echo "the test module did not run (the kernel log has no line of it)" >&2; exit 2; }
   echo "$out" | sed 's/^ifacetest: /  /'
-  echo "$out" | grep -q "^ifacetest: $1: ok\$" || fail
+  [ "$(echo "$out" | grep -cE '^ifacetest: [^: ]+: (ok|FAIL)$')" = 1 ] &&
+    [ "$(echo "$out" | tail -n 1)" = "ifacetest: $1: ok" ] &&
+    ! echo "$log" | grep -q 'FAIL' || fail
 }
 line() { if [ "$1" = 0 ]; then echo "  ok: $2"; else echo "  FAIL: $2"; fail; fi; }
 up() { $S sysctl -qw net.ipv6.conf.xnu0.disable_ipv6=1; $S ip link set xnu0 up || { echo "xnu0 did not come up" >&2; exit 2; }; }	# (no frames of Linux's own on it)
@@ -97,9 +124,17 @@ for t in $all; do
     load
     if $S mkdir /lib/firmware 2>/dev/null; then fwdir=1
     elif [ ! -d /lib/firmware ]; then echo "/lib/firmware could not be created" >&2; exit 2; fi
-    head -c 300001 /dev/urandom | $S tee /lib/firmware/fki-ifacetest.bin > /dev/null
+    head -c 300001 /dev/urandom > "$W/blob" || exit 2
+    $S sh -c '
+      [ ! -e /lib/firmware/fki-ifacetest.bin ] && [ ! -L /lib/firmware/fki-ifacetest.bin ] || exit 2
+      set -C; : > /lib/firmware/fki-ifacetest.bin
+    ' ||
+      { echo "firmware fixture already exists or cannot be created" >&2; exit 2; }
+    firmware=1
+    $S tee /lib/firmware/fki-ifacetest.bin < "$W/blob" > /dev/null || exit 2
     mod blob blob=fki-ifacetest.bin n=300001
-    $S rm -f /lib/firmware/fki-ifacetest.bin
+    $S rm -f /lib/firmware/fki-ifacetest.bin || exit 2
+    firmware=
     [ -z "$fwdir" ] || { $S rmdir /lib/firmware 2>/dev/null; fwdir=; };;
   net)		# 8 frames from Linux's raw socket to the foreign side, 12 back
     cur=none; load; up

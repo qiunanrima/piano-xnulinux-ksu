@@ -14,10 +14,13 @@
 #include <linux/err.h>
 #include <linux/etherdevice.h>
 #include <linux/firmware.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
 #include <linux/irqflags.h>
 #include <linux/kthread.h>
+#include <linux/kstrtox.h>
+#include <linux/limits.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -31,6 +34,13 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/timekeeping.h>
+#include <linux/uio.h>
+
+#if IS_ENABLED(CONFIG_MODULE_SIG_PROTECT)
+#define FKI_GKI 1
+#else
+#define FKI_GKI 0
+#endif
 
 int fki_version(void)
 {
@@ -79,7 +89,11 @@ EXPORT_SYMBOL(fki_random);
 
 int fki_random_wait(void)
 {
+#if FKI_GKI
+	return rng_is_initialized() ? 0 : -EAGAIN;
+#else
 	return wait_for_random_bytes();
+#endif
 }
 EXPORT_SYMBOL(fki_random_wait);
 
@@ -220,8 +234,13 @@ static void fki_idle_body(void *p)
 	set_current_state(TASK_IDLE);
 	WRITE_ONCE(fki_idle_task[smp_processor_id()], current);
 	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word (or the host event) it set first */
-	if ((!a->wake || !READ_ONCE(*a->wake)) && !(smp_processor_id() == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
+	if ((!a->wake || !READ_ONCE(*a->wake)) && !(smp_processor_id() == fki_cpu_map(0) && atomic_read(&fki_event_bits))) {
+#if FKI_GKI
+		schedule_hrtimeout(&t, HRTIMER_MODE_REL);
+#else
 		schedule_hrtimeout_range(&t, 50000, HRTIMER_MODE_REL);
+#endif
+	}
 	__set_current_state(TASK_RUNNING);
 	WRITE_ONCE(fki_idle_task[smp_processor_id()], NULL);
 	preempt_disable();
@@ -430,8 +449,120 @@ EXPORT_SYMBOL(fki_net_pending);
 
 /* ---- host file backing store ---- */
 
+#if FKI_GKI
+struct fki_gki_file {
+	struct file *file;
+	bool writable;
+	void *bounce;
+};
+
+/*
+ * Positional, buffered I/O only; use VFS checks and the inherited file's permissions.
+ * The loader must not change O_APPEND/O_DIRECT through this shared open file
+ * description while FKI uses it: checking f_flags cannot serialize F_SETFL.
+ */
+static int fki_gki_file_check(struct file *f, int write)
+{
+	fmode_t mode = write ? FMODE_WRITE : FMODE_READ;
+	fmode_t positional = write ? FMODE_PWRITE : FMODE_PREAD;
+	fmode_t capable = write ? FMODE_CAN_WRITE : FMODE_CAN_READ;
+
+	if (!(f->f_mode & mode))
+		return -EBADF;
+	if (!S_ISREG(file_inode(f)->i_mode) && !S_ISBLK(file_inode(f)->i_mode))
+		return -EINVAL;
+	if (!(f->f_mode & positional) || !(f->f_mode & capable) ||
+	    (write ? !f->f_op->write_iter : !f->f_op->read_iter) ||
+	    (READ_ONCE(f->f_flags) & (O_APPEND | O_DIRECT)))
+		return -EINVAL;
+	return 0;
+}
+
+static int fki_gki_file_range(unsigned long len, fki_u64 off)
+{
+	return off > LLONG_MAX || len > LONG_MAX || len > LLONG_MAX - off ? -EINVAL : 0;
+}
+
+static ssize_t fki_gki_file_io(struct file *f, int write, void *buf,
+			     unsigned long len, loff_t *pos)
+{
+	struct kvec vec = { .iov_base = buf, .iov_len = len };
+	struct iov_iter iter;
+	ssize_t ret;
+	int err = fki_gki_file_check(f, write);
+
+	if (err)
+		return err;
+	iov_iter_kvec(&iter, write ? ITER_SOURCE : ITER_DEST, &vec, 1, len);
+	if (!write)
+		return vfs_iter_read(f, &iter, pos, 0);
+	file_start_write(f);
+	ret = vfs_iter_write(f, &iter, pos, 0);
+	file_end_write(f);
+	return ret;
+}
+#endif
+
+/* GKI handles retain both a file reference and the access requested through FKI. */
+static struct file *fki_file_resolve(void *handle, int write)
+{
+#if FKI_GKI
+	struct fki_gki_file *h = handle;
+
+	if (!h || (write && !h->writable))
+		return NULL;
+	return h->file;
+#else
+	return handle;
+#endif
+}
+
 void *fki_file_open(const char *path, int writable, fki_u64 *size)
 {
+#if FKI_GKI
+	struct fki_gki_file *h;
+	struct file *f;
+	const char *p;
+	unsigned int fd;
+
+	/* Inherited descriptors must be resolved in the loader task, before handing off to helper threads. */
+	if (current->flags & PF_KTHREAD) {
+		pr_err("fki: GKI fd backing stores must be opened by the loading process, before starting helper kernel threads\n");
+		return NULL;
+	}
+	if (!path || strncmp(path, "fd:", 3) || !path[3] ||
+	    (writable != 0 && writable != 1))
+		goto bad_fd;
+	p = path + 3;
+	if (p[strspn(p, "0123456789")] || kstrtouint(p, 10, &fd) || fd > INT_MAX)
+		goto bad_fd;
+	f = fget(fd);
+	if (!f) {
+		pr_err("fki: GKI backing fd %u is not open in the loading process\n", fd);
+		return NULL;
+	}
+	if (fki_gki_file_check(f, 0) || (writable && fki_gki_file_check(f, 1))) {
+		pr_err("fki: GKI backing fd %u requires a readable, seekable regular file or block device with buffered iter I/O%s\n",
+		       fd, writable ? " and write access" : "");
+		fput(f);
+		return NULL;
+	}
+	h = kmalloc(sizeof(*h), GFP_KERNEL);
+	if (!h) {
+		fput(f);
+		return NULL;
+	}
+	h->file = f;
+	h->writable = writable;
+	h->bounce = NULL;
+	if (size)
+		*size = i_size_read(f->f_mapping->host);
+	return h;
+
+bad_fd:
+	pr_err("fki: GKI backing stores require fd:N (a nonnegative decimal descriptor inherited by the loading process)\n");
+	return NULL;
+#else
 	struct file *f = filp_open(path, (writable ? O_RDWR : O_RDONLY) | O_LARGEFILE, 0);
 
 	if (IS_ERR(f))
@@ -439,6 +570,7 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size)
 	if (size)	/* the mapping's host: a block device's own size (a device node's inode says 0) */
 		*size = i_size_read(f->f_mapping->host);
 	return f;
+#endif
 }
 EXPORT_SYMBOL(fki_file_open);
 
@@ -455,9 +587,14 @@ static void fki_file_rw_thunk(void *p)
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off)
 {
 	struct fki_file_args a = { file, write, buf, len, off, -EIO };
+	struct file *f = fki_file_resolve(file, write);
 
-	if (!file || (write && !(((struct file *)file)->f_mode & FMODE_WRITE)))
-		return -EBADF;		/* (a file opened to read: kernel_write() says so with a WARN) */
+	if (!f || (write && !(f->f_mode & FMODE_WRITE)))
+		return -EBADF;
+#if FKI_GKI
+	if ((!buf && len) || fki_gki_file_range(len, off))
+		return -EINVAL;
+#endif
 	fki_linux_runs(fki_file_rw_thunk, &a);
 	return a.ret;
 }
@@ -465,14 +602,27 @@ EXPORT_SYMBOL(fki_file_rw);
 
 static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len, fki_u64 off)
 {
-	struct file *f = file;
+	struct file *f = fki_file_resolve(file, write);
 	unsigned long done = 0;
 	long ret = 0;
 	void *bounce;
+#if FKI_GKI
+	struct fki_gki_file *h = file;
+
+	if (!len)
+		return 0;
+#endif
 
 	local_irq_enable();
 	preempt_enable();
+#if FKI_GKI
+	/* One full chunk per cached buffer keeps checkout to a single atomic pointer. */
+	bounce = xchg(&h->bounce, NULL);
+	if (!bounce)
+		bounce = kvmalloc(FKI_FILE_CHUNK, GFP_KERNEL);
+#else
 	bounce = kvmalloc(min(len, FKI_FILE_CHUNK), GFP_KERNEL);
+#endif
 	if (!bounce)
 		ret = -ENOMEM;
 	while (bounce && done < len) {
@@ -484,9 +634,17 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 			preempt_disable(); local_irq_disable();
 			memcpy(bounce, (char *)buf + done, n);
 			local_irq_enable(); preempt_enable();
+#if FKI_GKI
+			r = fki_gki_file_io(f, 1, bounce, n, &pos);
+#else
 			r = kernel_write(f, bounce, n, &pos);
+#endif
 		} else {
+#if FKI_GKI
+			r = fki_gki_file_io(f, 0, bounce, n, &pos);
+#else
 			r = kernel_read(f, bounce, n, &pos);
+#endif
 			if (r > 0) {
 				preempt_disable(); local_irq_disable();
 				memcpy((char *)buf + done, bounce, r);
@@ -501,7 +659,13 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 		if ((unsigned long)r < n)
 			break;
 	}
+#if FKI_GKI
+	/* Concurrent callers own separate buffers; only one is retained when idle. */
+	if (bounce && cmpxchg(&h->bounce, NULL, bounce))
+		kvfree(bounce);
+#else
 	kvfree(bounce);
+#endif
 	preempt_disable();
 	local_irq_disable();
 	return ret < 0 && !done ? ret : (long)done;
@@ -511,7 +675,7 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 static void fki_file_sync_thunk(void *p)
 {
 	struct fki_file_args *a = p;
-	struct file *f = a->file;
+	struct file *f = fki_file_resolve(a->file, 0);
 	long ret;
 
 	local_irq_enable();
@@ -536,17 +700,35 @@ EXPORT_SYMBOL(fki_file_sync);
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
 	loff_t pos = off;
+	struct file *f = fki_file_resolve(file, 1);
 
-	if (!file || !(((struct file *)file)->f_mode & FMODE_WRITE))
+	if (!f || !(f->f_mode & FMODE_WRITE))
 		return -EBADF;
-	return kernel_write(file, buf, len, &pos);
+#if FKI_GKI
+	if ((!buf && len) || fki_gki_file_range(len, off))
+		return -EINVAL;
+	return fki_gki_file_io(f, 1, (void *)buf, len, &pos);
+#else
+	return kernel_write(f, buf, len, &pos);
+#endif
 }
 EXPORT_SYMBOL(fki_file_pwrite);
 
 void fki_file_close(void *file)
 {
+#if FKI_GKI
+	struct fki_gki_file *h = file;
+
+	if (h) {
+		/* As with the file reference, all users must have stopped before close. */
+		kvfree(h->bounce);
+		fput(h->file);
+		kfree(h);
+	}
+#else
 	if (file)
 		filp_close(file, NULL);
+#endif
 }
 EXPORT_SYMBOL(fki_file_close);
 
@@ -557,6 +739,12 @@ static int __init fki_init(void)
 	struct net_device *dev;
 	int err, cpu;
 
+#if FKI_GKI
+	if (!rng_is_initialized()) {
+		pr_err("fki: random number generator is not initialized; retry module load once seeded\n");
+		return -EAGAIN;
+	}
+#endif
 	for_each_possible_cpu(cpu)
 		INIT_CSD(per_cpu_ptr(&fki_kick_csd, cpu), fki_kick_fn, NULL);
 	err = fki_arch_init();

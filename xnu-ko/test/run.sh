@@ -8,6 +8,19 @@ D=$(cd "$(dirname "$0")" && pwd)
 W=${W:-$D/build}; mkdir -p "$W"
 # -w: the module's files are not written for this compiler's user space warnings; -ftrivial-auto-var-init=zero: what
 # their compiled-out AArch64 statements would have set reads as 0 (test.c)
-${CC:-cc} -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=alignment -w \
-	-ftrivial-auto-var-init=zero -I"$D" "$D/test.c" "$D/reader.c" -o "$W/kotest" > "$W/build.log" 2>&1 || { head -60 "$W/build.log"; exit 1; }
-"$W/kotest"
+# Compile each configuration separately; test.c also supports a single NDK build without runner flags.
+for variant in plain cfi-clang cfi early; do
+	defines=()
+	case "$variant" in
+		cfi-clang) defines=(-DCONFIG_CFI_CLANG=1) ;;
+		cfi) defines=(-DCONFIG_CFI=1) ;;
+		early) defines=(-DXNU_EARLY_TEST_STANDIN=1 -DCONFIG_CFI=1) ;;
+	esac
+	binary="$W/kotest"
+	if [ "$variant" != plain ]; then binary="$W/kotest-$variant"; fi
+	${CC:-cc} -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=alignment -w \
+		-ftrivial-auto-var-init=zero "${defines[@]}" -I"$D" "$D/test.c" "$D/reader.c" -o "$binary" \
+		> "$W/build-$variant.log" 2>&1 || { head -60 "$W/build-$variant.log"; exit 1; }
+	printf 'Configuration: %s\n' "$variant"
+	"$binary"
+done

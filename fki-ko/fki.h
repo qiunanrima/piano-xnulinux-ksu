@@ -85,17 +85,21 @@ int fki_pac_swap(const struct fki_pac_keys *load, struct fki_pac_keys *save);
 fki_u64 fki_counter_frequency(void);
 fki_u64 fki_counter(void);
 void fki_random(void *buf, unsigned long len);
-/* sleeps until Linux's generator is seeded (process context): 0, or -errno when a signal comes first */
+/* Process context: waits until Linux's generator is seeded; returns 0, or -errno on interruption.
+ * Android GKI checks without sleeping and returns -EAGAIN if it is not seeded yet. */
 int fki_random_wait(void);
 /*
  * Physically contiguous memory with real physical addresses (for a foreign kernel whose own page tables
- * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two.
+ * the hardware walks). va is a kernel linear-map address (RW, not executable); r->size is the allocated size.
+ * CMA allocations, including the reserved CMA area, and carve-out allocations round up to a 2 MiB multiple.
+ * Small GKI allocations and the non-GKI fallback round up to a power-of-two page count.
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
- * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
- * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. Requires 4K pages,
+ * 48-bit VAs, four translation levels and at most 48-bit PAs; other geometries return -EOPNOTSUPP.
+ * Callers must check each L1 slot is empty before claiming it; fki_window_set installs one (then a full TLB flush).
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
@@ -202,7 +206,13 @@ void fki_fault_unregister(void);
 fki_u64 fki_phys_peek(fki_u64 pa);
 /*
  * A host file as backing store (a foreign block device's image). fki_file_open is called from ordinary Linux context
- * and returns an opaque handle (NULL on failure) and the file's size. fki_file_rw is called from inside fki_enter():
+ * and returns an opaque handle (NULL on failure) and, if size is non-NULL, the file's size. Linux accepts a path;
+ * Android GKI requires fd:N, a nonnegative decimal descriptor inherited by the loading process, and the open must
+ * run in that loader task, never a helper kernel thread. The descriptor must name a readable, seekable regular file
+ * or block device with buffered iter I/O, also writable when requested. The handle retains its own file reference:
+ * it may be passed to helper threads and must be closed once, after all users have stopped, even if a helper never ran.
+ * fki_file_close releases that reference without closing the loader's descriptor.
+ * fki_file_rw is called from inside fki_enter():
  * it lets Linux run (IRQs and preemption on) for the I/O, copies through a Linux bounce buffer to or from buf
  * (with IRQs off again), and returns the bytes moved or a negative errno.
  */

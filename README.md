@@ -98,6 +98,10 @@ Shipping it as a hosted service (what is distributed, what a user installs to ru
 What is still a stopgap is listed in [`docs/production.md`](docs/production.md). Notably: the OS cryptex is merged into
 the system volume, AMFI is patched and SIP relaxed, and memory access is slower than a native VM (4K pages vs 16K).
 
+For Android `android15-6.6` arm64 4K, see the [Kleaf build and device checks](docs/android.md).
+The Xiaomi Pad 8 Pro (`piano`) kernel inspected uses three page-table levels. FKI rejects the native
+`mode=3` mapping on that layout because XNU's fixed window overlaps Linux's vmalloc range.
+
 ## Requirements
 
 - An arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages, and at least 16 GB of RAM (8 GB reserved for the hosted

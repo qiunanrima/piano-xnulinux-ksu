@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Place this checkout at <ACK workspace>/external/xnulinux (docs/android.md).
+load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+
+kernel_module(
+    name = "android_modules",
+    kernel_build = "//common:kernel_aarch64",
+    srcs = [
+        "Kbuild",
+        "Makefile",
+        "fki-ko/Makefile",
+        "xnu-ko/Makefile",
+        "xnu-patches/include/linux64_abi.h",
+    ] + glob([
+        "fki-ko/*.c",
+        "fki-ko/*.h",
+        "fki-ko/*.S",
+        "xnu-ko/*.c",
+        "xnu-ko/*.h",
+        "xnu-ko/*.S",
+    ]),
+    outs = [
+        "fki-ko/fki.ko",
+        "xnu-ko/xnu.ko",
+    ],
+)

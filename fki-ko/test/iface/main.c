@@ -9,6 +9,11 @@
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/fs.h>
+#ifdef CONFIG_MODULE_SIG_PROTECT
+#include <linux/file.h>
+#include <linux/kstrtox.h>
+#include <linux/uio.h>
+#endif
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
@@ -625,6 +630,44 @@ static void t_chan(void)
 
 static long kread(const char *name, void *buf, unsigned long len, loff_t off, loff_t *size)
 {
+#ifdef CONFIG_MODULE_SIG_PROTECT
+	struct file *f;
+	struct kvec vec = { .iov_base = buf, .iov_len = len };
+	struct iov_iter iter;
+	const char *p;
+	unsigned int fd;
+	long r;
+
+	if (!name || strncmp(name, "fd:", 3) || !name[3])
+		return -EINVAL;
+	p = name + 3;
+	if (p[strspn(p, "0123456789")] || kstrtouint(p, 10, &fd) || fd > INT_MAX)
+		return -EINVAL;
+	if (off < 0 || len > MAX_RW_COUNT || len > LLONG_MAX - off)
+		return -EINVAL;
+	f = fget(fd);
+	if (!f)
+		return -EBADF;
+	if (!(f->f_mode & FMODE_READ)) {
+		r = -EBADF;
+		goto put;
+	}
+	if ((!S_ISREG(file_inode(f)->i_mode) && !S_ISBLK(file_inode(f)->i_mode)) ||
+	    !(f->f_mode & FMODE_LSEEK) || !(f->f_mode & FMODE_PREAD) ||
+	    !(f->f_mode & FMODE_CAN_READ) || !f->f_op->read_iter ||
+	    (READ_ONCE(f->f_flags) & (O_APPEND | O_DIRECT))) {
+		r = -EINVAL;
+		goto put;
+	}
+	/* A local position leaves the loading process's shared file offset alone. */
+	iov_iter_kvec(&iter, ITER_DEST, &vec, 1, len);
+	r = vfs_iter_read(f, &iter, &off, 0);
+	if (size)
+		*size = i_size_read(f->f_mapping->host);
+put:
+	fput(f);
+	return r;
+#else
 	struct file *f = filp_open(name, O_RDONLY | O_LARGEFILE, 0);
 	long r;
 
@@ -635,6 +678,7 @@ static long kread(const char *name, void *buf, unsigned long len, loff_t off, lo
 		*size = i_size_read(f->f_mapping->host);
 	filp_close(f, NULL);
 	return r;
+#endif
 }
 
 struct io { void *file; int write; void *buf; unsigned long len; fki_u64 off; long r; int atomic; };
@@ -652,15 +696,24 @@ static long io_fn(void *p)
 
 static void t_file(void)
 {
-	unsigned char *a = vmalloc(n + 4096), *b = vmalloc(n + 8192);
+	unsigned char *a = NULL, *b = NULL;
 	unsigned long big = 300000, i;
 	fki_u64 size = ~0ULL;
 	loff_t ksize = 0;
 	void *f, *fw;
-	long kr;
+	long kr, ref;
 
-	if (!a || !b || n < big + 4096)
+	if (n < big + 4096 || n > MAX_RW_COUNT - 8192UL ||
+	    (*dev && (devn < 4096 || devn > LLONG_MAX))) {
+		CHECK(0, "invalid file sizes: n=%lu devn=%lu", n, devn);
+		return;
+	}
+	a = vmalloc(n + 4096);
+	b = vmalloc(n + 8192);
+	if (!a || !b) {
+		CHECK(0, "file buffer allocation failed");
 		goto out;
+	}
 	f = fki_file_open(path, 0, &size);
 	CHECK(f && size == n, "fki_file_open(a file of %lu bytes, to read): %s, size %llu", n, f ? "a handle" : "NO handle", size);
 	if (!f)
@@ -700,8 +753,9 @@ static void t_file(void)
 		      "fki_file_rw(write 100 bytes 4096 past the end) = %ld: the kernel's own read finds %lld bytes (to be %lu), both writes in place, zeros between", o[1].r, ksize, n + 4196);
 	}
 	kr = fki_file_pwrite(fw, "pwrite", 6, 1);
-	kread(path, b, 16, 0, NULL);
-	CHECK(kr == 6 && !memcmp(b + 1, "pwrite", 6), "fki_file_pwrite(6 bytes at 1) = %ld: %s", kr, !memcmp(b + 1, "pwrite", 6) ? "in the file" : "NOT in the file");
+	ref = kread(path, b, 16, 0, NULL);
+	CHECK(kr == 6 && ref == 16 && !memcmp(b + 1, "pwrite", 6), "fki_file_pwrite(6 bytes at 1) = %ld: %s", kr,
+	      ref == 16 && !memcmp(b + 1, "pwrite", 6) ? "in the file" : "NOT in the file");
 	kr = fki_file_pwrite(NULL, "x", 1, 0);
 	CHECK(kr == -EBADF, "fki_file_pwrite() without a file = %ld", kr);
 	fki_file_close(fw);
@@ -712,6 +766,7 @@ static void t_file(void)
 	fki_file_close(NULL);
 	f = fki_file_open("/nonexistent/ifacetest", 0, &size);
 	CHECK(!f, "fki_file_open(a path that is not there): %s", f ? "a handle" : "no handle");
+	fki_file_close(f);
 	if (*dev) {
 		size = ~0ULL;
 		f = fki_file_open(dev, 0, &size);
@@ -733,22 +788,38 @@ out:
 
 static void t_blob(void)
 {
-	unsigned char *b = vmalloc(n + 4096);
-	char name[128], none[128];
+	unsigned char *b;
+	char none[128];
+#ifndef CONFIG_MODULE_SIG_PROTECT
+	char name[128];
+#endif
+	const char *reference;
 	const void *data = NULL;
 	unsigned long size = 0;
 	void *handle = NULL;
 	long kr;
 	int err;
 
-	if (!b)
+	if (!n || n > MAX_RW_COUNT - 4096UL) {
+		CHECK(0, "invalid blob size: n=%lu", n);
 		return;
+	}
+	b = vmalloc(n + 4096);
+	if (!b) {
+		CHECK(0, "blob buffer allocation failed");
+		return;
+	}
+#ifdef CONFIG_MODULE_SIG_PROTECT
+	reference = path;
+#else
 	snprintf(name, sizeof(name), "/lib/firmware/%s", blob);
+	reference = name;
+#endif
 	snprintf(none, sizeof(none), "%s.none", blob);
-	kr = kread(name, b, n + 4096, 0, NULL);
+	kr = kread(reference, b, n + 4096, 0, NULL);
 	err = fki_blob_get(blob, &data, &size, &handle);
 	CHECK(!err && size == n && kr == n && data && !memcmp(data, b, n), "fki_blob_get(\"%s\") = %d: %lu bytes, %s the kernel's own read of %s (%ld bytes)",
-	      blob, err, size, !err && kr == n && size == n && !memcmp(data, b, n) ? "the same as" : "NOT", name, kr);
+	      blob, err, size, !err && kr == n && size == n && data && !memcmp(data, b, n) ? "the same as" : "NOT", reference, kr);
 	if (!err)
 		fki_blob_put(handle);
 	err = fki_blob_get(none, &data, &size, &handle);

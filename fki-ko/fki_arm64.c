@@ -4,21 +4,32 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#ifdef CONFIG_MODULE_SIG_PROTECT
+#define FKI_GKI_RAM
+#ifdef CONFIG_DMA_CMA
+#include <linux/cma.h>
+#include <linux/dma-map-ops.h>
+#endif
+#endif
+#ifdef CONFIG_ZONE_DEVICE
 #include <linux/efi.h>
+#include <linux/ioport.h>
+#include <linux/delay.h>
+#include <linux/memremap.h>
+#endif
 #include <linux/gfp.h>
 #include <linux/io.h>
-#include <linux/ioport.h>
 #include <linux/irqflags.h>
 #include <linux/kprobes.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
+#include <linux/spinlock.h>
 #include <linux/module.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
-#include <linux/delay.h>
-#include <linux/memremap.h>
 #include <linux/vmalloc.h>
 #include <asm/arch_timer.h>
 #include <asm/barrier.h>
@@ -51,14 +62,18 @@ EXPORT_SYMBOL(fki_cpu_id);
  * patch calls it directly; here it is found once through kallsyms (via a kprobe).
  */
 typedef int (*set_memory_fn)(unsigned long addr, int numpages);
+struct cma;
+#ifndef FKI_GKI_RAM
 typedef struct page *(*alloc_contig_fn)(unsigned long nr_pages, gfp_t gfp, int nid, nodemask_t *nodemask);
 typedef void (*free_contig_fn)(unsigned long pfn, unsigned long nr_pages);
 static alloc_contig_fn p_alloc_contig;
 static free_contig_fn p_free_contig;
-struct cma;
+#ifdef CONFIG_DMA_CMA
 static struct cma **p_cma_area;	/* the default CMA area (cma= on the command line), if any */
 static struct page *(*p_cma_alloc)(struct cma *, unsigned long, unsigned int, bool);	/* not exported on every kernel */
 static bool (*p_cma_release)(struct cma *, const struct page *, unsigned long);
+#endif
+#endif
 static set_memory_fn p_set_memory_x, p_set_memory_nx;
 static unsigned long p_stext, p_end;
 static u64 *p_kimage_voffset;
@@ -78,13 +93,17 @@ static int fki_resolve(void)
 		unregister_kprobe(&kp);
 	}
 	p_set_memory_x = (set_memory_fn)lookup("set_memory_x");
+#ifndef FKI_GKI_RAM
 	p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages_noprof");
 	if (!p_alloc_contig)
 		p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages");
 	p_free_contig = (free_contig_fn)lookup("free_contig_range");
+#ifdef CONFIG_DMA_CMA
 	p_cma_area = (struct cma **)lookup("dma_contiguous_default_area");
 	p_cma_alloc = (void *)lookup("cma_alloc");
 	p_cma_release = (void *)lookup("cma_release");
+#endif
+#endif
 	p_set_memory_nx = (set_memory_fn)lookup("set_memory_nx");
 	p_stext = lookup("_stext");
 	p_end = lookup("_end");
@@ -314,27 +333,127 @@ EXPORT_SYMBOL(fki_phys_peek);
 /* ---- contiguous memory and the top foreign window ---- */
 
 static unsigned long carve_base, carve_mb, reserve_mb;
+#ifdef CONFIG_ZONE_DEVICE
 module_param(carve_base, ulong, 0444);
 module_param(carve_mb, ulong, 0444);
+#else
+static int fki_carve_param_reject(const char *val, const struct kernel_param *kp)
+{
+	pr_err("fki: %s requires CONFIG_ZONE_DEVICE\n", kp->name);
+	return -EOPNOTSUPP;
+}
+
+static const struct kernel_param_ops fki_carve_param_ops = {
+	.set = fki_carve_param_reject,
+	.get = param_get_ulong,
+};
+module_param_cb(carve_base, &fki_carve_param_ops, &carve_base, 0444);
+module_param_cb(carve_mb, &fki_carve_param_ops, &carve_mb, 0444);
+#endif
 module_param(reserve_mb, ulong, 0444);
 static struct page *resv_pg;
 static unsigned long resv_cnt;
-static bool resv_used, carve_used;
+static bool resv_used;
+static DEFINE_SPINLOCK(resv_lock);
+#ifdef CONFIG_ZONE_DEVICE
+static bool carve_used;
+#endif
 
-static void fki_reserve(void)
+static struct cma *fki_ram_cma(void)
 {
-	unsigned long cnt = ALIGN(reserve_mb << 20, SZ_2M) >> PAGE_SHIFT;
-
-	if (carve_mb)
-		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb, carve_base);
-	if (!reserve_mb || fki_resolve() || !p_cma_area || !*p_cma_area || !p_cma_alloc)
-		return;
-	resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
-	if (resv_pg)
-		resv_cnt = cnt;
-	pr_info("fki: %lu MiB for the foreign kernel's DRAM %s\n", reserve_mb, resv_pg ? "reserved" : "NOT reserved (CMA)");
+#ifdef CONFIG_DMA_CMA
+#ifdef FKI_GKI_RAM
+	return dma_contiguous_default_area;
+#else
+	if (p_cma_area && p_cma_alloc && p_cma_release)
+		return *p_cma_area;
+#endif
+#endif
+	return NULL;
 }
 
+/* Data RAM on GKI uses only exported KMI, independently of executable memory. */
+static int fki_ram_prepare(void)
+{
+#ifndef FKI_GKI_RAM
+	return fki_resolve();
+#else
+	return 0;
+#endif
+}
+
+static struct page *fki_ram_cma_alloc(unsigned long cnt)
+{
+#ifdef CONFIG_DMA_CMA
+	struct cma *cma = fki_ram_cma();
+
+	if (!cma)
+		return NULL;
+#ifdef FKI_GKI_RAM
+	return cma_alloc(cma, cnt, get_order(SZ_2M), true);
+#else
+	return p_cma_alloc(cma, cnt, get_order(SZ_2M), true);
+#endif
+#else
+	return NULL;
+#endif
+}
+
+static void fki_ram_cma_free(struct page *pg, unsigned long cnt)
+{
+	bool released = false;
+
+#ifdef CONFIG_DMA_CMA
+#ifdef FKI_GKI_RAM
+	released = cma_release(fki_ram_cma(), pg, cnt);
+#else
+	released = p_cma_release(fki_ram_cma(), pg, cnt);
+#endif
+#endif
+	WARN_ON_ONCE(!released);
+}
+
+static int fki_reserve(void)
+{
+	unsigned long bytes;
+	int err;
+
+#ifdef CONFIG_ZONE_DEVICE
+	if (carve_mb)
+		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb, carve_base);
+#endif
+	if (!reserve_mb)
+		return 0;
+	if (check_mul_overflow(reserve_mb, SZ_1M, &bytes) || bytes > ULONG_MAX - (SZ_2M - 1)) {
+		err = -EOVERFLOW;
+		goto fail;
+	}
+	err = fki_ram_prepare();
+	if (err)
+		goto fail;
+	if (!fki_ram_cma()) {
+		err = -ENODEV;
+		goto fail;
+	}
+	resv_cnt = ALIGN(bytes, SZ_2M) >> PAGE_SHIFT;
+	resv_pg = fki_ram_cma_alloc(resv_cnt);
+	if (!resv_pg) {
+		resv_cnt = 0;
+		err = -ENOMEM;
+		goto fail;
+	}
+	pr_info("fki: %lu MiB for the foreign kernel's DRAM reserved\n", reserve_mb);
+	return 0;
+fail:
+	pr_err("fki: reserve_mb=%lu: default CMA reservation failed (%d)\n", reserve_mb, err);
+#ifdef CONFIG_MODULE_SIG_PROTECT
+	return err;
+#else
+	return 0;	/* Non-GKI reservation remains best effort. */
+#endif
+}
+
+#ifdef CONFIG_ZONE_DEVICE
 static int fki_carve_check(unsigned long base, unsigned long len)
 {
 	unsigned long end = base + len;
@@ -443,19 +562,46 @@ static void *fki_carve_map(void)
 	carve_va = va;
 	return va;
 }
+#else
+struct page *fki_foreign_page(unsigned long pa)
+{
+	return NULL;
+}
+
+int fki_foreign_held(unsigned long pa)
+{
+	return -EFAULT;
+}
+#endif
 
 int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
-	unsigned long n = 1;
+	unsigned long n, aligned, flags;
 	struct page *pg;
-	int err = fki_resolve();
+	int err;
+#ifdef FKI_GKI_RAM
+	unsigned int order;
+#endif
 
+	if (!size)
+		return -EINVAL;
+	if (size > ULONG_MAX - (SZ_2M - 1))
+		return -EOVERFLOW;
+	aligned = ALIGN(size, SZ_2M);
+	err = fki_ram_prepare();
 	if (err)
 		return err;
+#ifdef CONFIG_ZONE_DEVICE
 	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (SZ_2M - 1))) {
 		unsigned long clen = ALIGN(size, SZ_2M);
 		void *va;
 
+#ifdef FKI_GKI_RAM
+		/* The carve-out checks still need the private kernel image metadata. */
+		err = fki_resolve();
+		if (err)
+			return err;
+#endif
 		err = fki_carve_check(carve_base, clen);
 		if (err)
 			return err;
@@ -474,34 +620,65 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		}
 		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
 	}
-	if (resv_pg && !resv_used && ALIGN(size, SZ_2M) >> PAGE_SHIFT <= resv_cnt) {
+#endif
+#ifdef FKI_GKI_RAM
+	/* Keep small allocations out of the foreign DRAM reservation. */
+	order = get_order(size);
+	if (size < SZ_2M && order < NR_PAGE_ORDERS) {
+		pg = alloc_pages(GFP_KERNEL | __GFP_NOWARN, order);
+		n = 1UL << order;
+		if (!pg)
+			return -ENOMEM;
+		goto allocated;
+	}
+#endif
+	spin_lock_irqsave(&resv_lock, flags);
+	if (resv_pg && !resv_used && (aligned >> PAGE_SHIFT) <= resv_cnt) {
 		resv_used = true;
+		spin_unlock_irqrestore(&resv_lock, flags);
 		r->va = page_address(resv_pg);
-		r->size = ALIGN(size, SZ_2M);
+		r->size = aligned;
 		memset(r->va, 0, r->size);
 		r->pa = page_to_phys(resv_pg);
 		r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
 		return 0;
 	}
-	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
-		unsigned long cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
-		pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+	spin_unlock_irqrestore(&resv_lock, flags);
+#ifndef FKI_GKI_RAM
+	if (size >= (64UL << 20))
+#endif
+	{
+		unsigned long cnt = aligned >> PAGE_SHIFT;
+
+		pg = fki_ram_cma_alloc(cnt);
 		if (pg) {
 			r->va = page_address(pg);
 			memset(r->va, 0, cnt << PAGE_SHIFT);
 			r->pa = page_to_phys(pg);
 			r->size = cnt << PAGE_SHIFT;
 			r->handle = (void *)((unsigned long)pg | 1);
-				return 0;
+			return 0;
 		}
 	}
-	if (!p_alloc_contig)
+#ifdef FKI_GKI_RAM
+	if (!fki_ram_cma()) {
+		pr_err("fki: contiguous allocation of %lu bytes requires a default CMA area (CONFIG_DMA_CMA) on GKI\n", size);
+		return -ENODEV;
+	}
+	pr_err("fki: default CMA allocation of %lu bytes failed on GKI\n", aligned);
+	return -ENOMEM;
+allocated:
+#else
+	if (!p_alloc_contig || !p_free_contig)
 		return -ENOENT;
-	while ((n << PAGE_SHIFT) < size)
-		n <<= 1;
+	/* This fallback rounds up to a power-of-two page count, not a 2 MiB multiple. */
+	if (size > (1UL << (BITS_PER_LONG - 1)))
+		return -EOVERFLOW;
+	n = 1UL << get_order(size);
 	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
 	if (!pg)
 		return -ENOMEM;
+#endif
 	r->va = page_address(pg);
 	memset(r->va, 0, n << PAGE_SHIFT);
 	r->pa = page_to_phys(pg);
@@ -513,6 +690,9 @@ EXPORT_SYMBOL(fki_contig_alloc);
 
 void fki_contig_free(struct fki_region *r)
 {
+	unsigned long flags;
+
+#ifdef CONFIG_ZONE_DEVICE
 	if ((unsigned long)r->handle == 4) {
 		spin_lock(&carve_lock);
 		carve_live = 0;
@@ -520,30 +700,56 @@ void fki_contig_free(struct fki_region *r)
 		carve_used = false;
 		return;
 	}
+#endif
 	if ((unsigned long)r->handle & 2) {
+		spin_lock_irqsave(&resv_lock, flags);
 		resv_used = false;	/* back to the reservation, for the next run */
+		spin_unlock_irqrestore(&resv_lock, flags);
 		return;
 	}
 	if ((unsigned long)r->handle & 1) {
-		p_cma_release(*p_cma_area, (struct page *)((unsigned long)r->handle & ~1UL), r->size >> PAGE_SHIFT);
+		fki_ram_cma_free((struct page *)((unsigned long)r->handle & ~1UL), r->size >> PAGE_SHIFT);
 		return;
 	}
+#ifdef FKI_GKI_RAM
+	__free_pages((struct page *)r->handle, get_order(r->size));
+#else
 	if (p_free_contig)
 		p_free_contig(page_to_pfn((struct page *)r->handle), r->size >> PAGE_SHIFT);
+#endif
 }
 EXPORT_SYMBOL(fki_contig_free);
 
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 {
-	u64 ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
-	u64 *l0 = phys_to_virt(ttbr1 & ~0xfffULL);
-	u64 e = READ_ONCE(l0[(va >> 39) & 511]);
+#if PAGE_SHIFT != 12 || CONFIG_ARM64_VA_BITS != 48 || CONFIG_PGTABLE_LEVELS != 4 || CONFIG_ARM64_PA_BITS > 48
+	/*
+	 * With 39-bit VAs TTBR1 is already L1, and XNU's window overlaps
+	 * Linux's vmalloc space. Empty entries are not a VA reservation.
+	 * Other translation geometries are not supported by this interface.
+	 */
+	pr_err("fki: the native foreign window requires a 4K, 48-bit VA, four-level host layout with at most 48-bit PAs\n");
+	return -EOPNOTSUPP;
+#else
+	u64 ttbr1, *l0, e;
+
+#ifdef ARM64_HAS_S1PIE
+	/* The foreign descriptors require direct permission encoding. */
+	if (alternative_has_cap_unlikely(ARM64_HAS_S1PIE)) {
+		pr_err("fki: the native foreign window does not support host Stage-1 Permission Indirection (S1PIE)\n");
+		return -EOPNOTSUPP;
+	}
+#endif
+	ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
+	l0 = phys_to_virt(ttbr1 & ~0xfffULL);
+	e = READ_ONCE(l0[(va >> 39) & 511]);
 
 	if ((e & 3) != 3)
 		return -ENOENT;
 	*l1_pa = e & GENMASK_ULL(47, 12);
 	*l1_va = phys_to_virt(*l1_pa);
 	return 0;
+#endif
 }
 EXPORT_SYMBOL(fki_window_l1);
 
@@ -704,8 +910,12 @@ static void fki_free_alt_stacks(void)
 
 int fki_arch_init(void)
 {
-	int cpu;
+	int cpu, err;
 
+	if (PAGE_SIZE != SZ_4K) {
+		pr_err("fki: native arm64 requires 4K host pages\n");
+		return -EOPNOTSUPP;
+	}
 	/*
 	 * Two hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
 	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
@@ -731,14 +941,23 @@ int fki_arch_init(void)
 		}
 		fki_alt_stack[cpu] = page_address(pg);
 	}
-	fki_reserve();
+	err = fki_reserve();
+	if (err) {
+		fki_free_alt_stacks();
+		return err;
+	}
 	return 0;
 }
 
 void fki_arch_exit(void)
 {
-	if (resv_pg && !resv_used)
-		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
+	if (resv_pg) {
+		fki_ram_cma_free(resv_pg, resv_cnt);
+		resv_pg = NULL;
+		resv_cnt = 0;
+		resv_used = false;
+	}
+#ifdef CONFIG_ZONE_DEVICE
 	if (carve_va) {
 		unsigned int n = 0;
 
@@ -749,5 +968,6 @@ void fki_arch_exit(void)
 		}
 		memunmap_pages(&carve_pgmap);
 	}
+#endif
 	fki_free_alt_stacks();
 }

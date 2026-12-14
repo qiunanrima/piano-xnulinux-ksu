@@ -16,19 +16,43 @@
 #include "world.h"
 #include "../xnu-patches/include/linux64_abi.h"
 
+#ifdef XNU_EARLY_IMAGE
+/* Reject unsupported options explicitly; Linux can ignore unknown module parameters. */
+#define xnu_boot_param(name, type, perm) module_param(name, type, 0444)
+#else
+#define xnu_boot_param(name, type, perm) module_param(name, type, perm)
+#endif
+
+#ifndef XNU_EARLY_IMAGE
 static char *image = "xnu/kernel.macho";
 module_param(image, charp, 0444);
+#else
+static char *image;
+module_param(image, charp, 0444);
+#ifndef XNU_EARLY_SYMBOLS_DECLARED
+extern const unsigned char xnu_early_start[], xnu_early_end[];
+#endif
+static int early_test;
+module_param(early_test, int, 0444);
+#endif
 static int mode = 2;
 module_param(mode, int, 0444);
+static int probe_only;
+module_param(probe_only, int, 0444);
 static int ram_mb = 256;
 module_param(ram_mb, int, 0444);
-static int kmax;	/* end the run after this many XNU kprintf lines (0: no limit) */
+#ifdef XNU_EARLY_IMAGE
+static int kmax = 1;
+#else
+static int kmax;
+#endif
+/* End the run after this many XNU kprintf lines (0: no limit). */
 module_param(kmax, int, 0444);
 static int kcount;
 static int idle_max;	/* end the run after this many XNU idle rounds (0: never) */
-module_param(idle_max, int, 0444);
+xnu_boot_param(idle_max, int, 0444);
 static int quiet_console = 1;	/* drop the known high-volume console and kprintf lines (see quiet_line) */
-module_param(quiet_console, int, 0444);
+xnu_boot_param(quiet_console, int, 0444);
 static int quiet_line(const char *l, unsigned n)
 {
 	static const char *const pfx[] = { "com.apple.xpc.launchd|", "kmutil: AppleImage4", "cryptexd: AppleImage4", "ACMTRM", "ACM:",
@@ -90,11 +114,11 @@ static inline unsigned this_slot(void)
 }
 /* Writing 1 ends the run at XNU's next call into the host; insmod returns and the module can be removed */
 static int stop_run;
-module_param(stop_run, int, 0644);
+xnu_boot_param(stop_run, int, 0644);
 static int assert_fatal;	/* 1: a failed XNU assert() ends the run; 0: report it and let XNU continue */
-module_param(assert_fatal, int, 0444);
+xnu_boot_param(assert_fatal, int, 0444);
 static int xo_compat;		/* 1: opt-in fallback relaxing --x to r-x when host lacks FKI_CAP_EXEC_ONLY */
-module_param(xo_compat, int, 0444);
+xnu_boot_param(xo_compat, int, 0444);
 /*
  * EL0 KTCB lacks EL1 MRS emulation, so el0_patch_image replaces 2 ID_AA64ISAR0/PFR0_EL1
  * instructions in com.apple.kec.corecrypto, invalidating its static __TEXT HMAC.
@@ -104,7 +128,7 @@ module_param(xo_compat, int, 0444);
  * updated after verifying the digest and that exactly those 2 ID-reg patches were applied.
  */
 static char *el0_fips_sha256 = "";
-module_param(el0_fips_sha256, charp, 0444);
+xnu_boot_param(el0_fips_sha256, charp, 0444);
 
 /* fki_pac_swap failed in an EL0 upcall: said here (XNU's keys may still be loaded); world.S then ends the run */
 __attribute__((target("branch-protection=none")))
@@ -131,12 +155,12 @@ static void *blob;
 static char *ramdisk;
 /* Extra XNU boot arguments, appended to the built-in command line */
 static char *bootargs;
-module_param(bootargs, charp, 0444);
-module_param(ramdisk, charp, 0444);
+xnu_boot_param(bootargs, charp, 0444);
+xnu_boot_param(ramdisk, charp, 0444);
 static const void *rd_data; static unsigned long rd_size; static void *rd_blob;
 /* The static trust cache a bootloader passes (raw trust cache module, e.g. the payload of the OS's StaticTrustCache.img4) */
 static char *trustcache;
-module_param(trustcache, charp, 0444);
+xnu_boot_param(trustcache, charp, 0444);
 static const void *tc_data; static unsigned long tc_size; static void *tc_blob;
 #define TC_SEG_SIZE (tc_size ? tc_size + 8 : 0)	/* trust_cache_offsets_t { num_caches = 1, offsets[1] } + the module */
 /*
@@ -144,21 +168,25 @@ static const void *tc_data; static unsigned long tc_size; static void *tc_blob;
  * out; XnuDisplay (kexts/XnuDisplay) copies each frame WindowServer swaps into it. fb_width=0 boots without one. A host thread
  * writes it to fb_dump (raw BGRA, fb_width x fb_height) every fb_dump_ms milliseconds when both are set.
  */
+#ifdef XNU_EARLY_IMAGE
+static int fb_width, fb_height = 800;
+#else
 static int fb_width = 1280, fb_height = 800;
+#endif
 module_param(fb_width, int, 0444);
-module_param(fb_height, int, 0444);
+xnu_boot_param(fb_height, int, 0444);
 static char *fb_dump;
-module_param(fb_dump, charp, 0444);
+xnu_boot_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 1000;
-module_param(fb_dump_ms, int, 0444);
+xnu_boot_param(fb_dump_ms, int, 0444);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
 #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * fb_height * 4 : 0)
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
 /* A root disk backed by a host file (an HFS+ image): XNU's memdev md0 in host mode (LINUX64_CALL_RAMDISK_SIZE, _RW). */
 static char *hostdisk;
 static int hostdisk_rw;
-module_param(hostdisk, charp, 0444);
-module_param(hostdisk_rw, int, 0444);
+xnu_boot_param(hostdisk, charp, 0444);
+xnu_boot_param(hostdisk_rw, int, 0444);
 static void *hd_file; static fki_u64 hd_size;
 /*
  * fki's byte channels (fki.h: /dev/xnu-chan0, /dev/xnu-chan1 on the host). Channel 0 is this module's: what a host
@@ -181,13 +209,13 @@ _Static_assert(FKI_CHANNELS <= LINUX64_CHANNELS && FKI_EVENT_CHAN(1) == LINUX64_
  * (tools/hosted/xnu-input.py appends them); LINUX64_CALL_INPUT_READ reads the whole records written since the load.
  */
 static char *input_in;
-module_param(input_in, charp, 0444);
+xnu_boot_param(input_in, charp, 0444);
 static char *keystore;		/* the hosted keystore's file (XnuEAN's EAN blobs): read and written through LINUX64_CALL_KEYSTORE_RW */
-module_param(keystore, charp, 0444);
+xnu_boot_param(keystore, charp, 0444);
 static void *ks_file;
 /* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW, _SYNC) */
 static char *disk;
-module_param(disk, charp, 0444);
+xnu_boot_param(disk, charp, 0444);
 static void *dk_file; static fki_u64 dk_size;
 /*
  * What iBoot tells an APFS boot in /chosen: the system volume's UUID (boot-uuid; boot-arg rd=uuid finds the root by it) and
@@ -195,15 +223,15 @@ static void *dk_file; static fki_u64 dk_size;
  * boot cryptexes, the OS cryptex with the dyld shared cache, before launchd runs).
  */
 static char *boot_uuid, *preboot_uuid;
-module_param(boot_uuid, charp, 0444);
-module_param(preboot_uuid, charp, 0444);
+xnu_boot_param(boot_uuid, charp, 0444);
+xnu_boot_param(preboot_uuid, charp, 0444);
 /*
  * root_uuid: the root volume itself, by its APFS volume UUID, as /chosen root-matching (IOFindBSDRoot takes it before
  * boot-uuid): BSD disk numbers follow probe order and change from boot to boot, and the boot-uuid route waits on APFS to
  * publish boot-uuid-media from its volume group tree, which a disk that never booted on a Mac does not have yet.
  */
 static char *root_uuid;
-module_param(root_uuid, charp, 0444);
+xnu_boot_param(root_uuid, charp, 0444);
 static char root_matching[256];
 /* One of the three as XNU takes it (uuid_parse: kern.bootuuid, kern.apfsprebootuuid): 8-4-4-4-12 hexadecimal digits; an empty one is none */
 static int uuid_ok(const char *s)
@@ -279,28 +307,28 @@ struct boot_args_v2 {			/* pexpert/arm64/boot.h layout */
  * waits on apsd). It must have the form of a Mac model identifier.
  */
 static char *model = "VirtualMac2,1";	/* Apple's own virtual Mac's model identifier */
-module_param(model, charp, 0444);
+xnu_boot_param(model, charp, 0444);
 /* XNU reads /product/product-soc-name for machdep.cpu.brand_string. Playwright looks for "Apple" there via Node.js. */
 static char *soc_name = "Apple Virtual";
-module_param(soc_name, charp, 0444);
+xnu_boot_param(soc_name, charp, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's
  * Cortex-A725s), so the AMP scheduler keeps foreground threads on the 'P' ones. 0: every CPU 'P'. */
 static unsigned long ecpus;
-module_param(ecpus, ulong, 0444);
+xnu_boot_param(ecpus, ulong, 0444);
 static char *gpu_model;
-module_param(gpu_model, charp, 0444);
+xnu_boot_param(gpu_model, charp, 0444);
 /* The serial number, the memory's type and maker, and the disk's medium ("Solid State" or "Rotational", for XnuDisk). */
 static char *serial, *dram_type, *dram_vendor, *disk_medium;
-module_param(serial, charp, 0444);
-module_param(dram_type, charp, 0444);
-module_param(dram_vendor, charp, 0444);
-module_param(disk_medium, charp, 0444);
+xnu_boot_param(serial, charp, 0444);
+xnu_boot_param(dram_type, charp, 0444);
+xnu_boot_param(dram_vendor, charp, 0444);
+xnu_boot_param(disk_medium, charp, 0444);
 /*
  * The hosted system's ECID (/chosen "unique-chip-id"): with /product "udid-version" 2, MobileGestalt's device identifier
  * (UDID) is the chip id and this. 0: the platform's own, the same on every host.
  */
 static unsigned long ecid;
-module_param(ecid, ulong, 0444);
+xnu_boot_param(ecid, ulong, 0444);
 
 /* the compressor's limit is in VM pages: 6 GB either way */
 static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
@@ -508,7 +536,7 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 /* A secondary CPU's host thread: its own world, entered at linux64_cpu_entry(cpu_data); returns when the run ends */
 static unsigned long cpu_start_arg[XNU_MAX_CPUS];
 static int park_secondaries;	/* diagnostics: 1 keeps secondary CPUs out of XNU */
-module_param(park_secondaries, int, 0444);
+xnu_boot_param(park_secondaries, int, 0444);
 static int cpu_fn(void *arg)
 {
 	int c = (int)(unsigned long)arg;
@@ -556,7 +584,7 @@ static int cpu_fn(void *arg)
 #define ACCT_N 64
 static unsigned long acct_ticks_slot[LINUX64_CPU_SLOTS][ACCT_N], acct_calls_slot[LINUX64_CPU_SLOTS][ACCT_N], acct_disk_slot[LINUX64_CPU_SLOTS];
 static int perf;
-module_param(perf, int, 0644);
+xnu_boot_param(perf, int, 0644);
 static volatile const unsigned long *xnu_el0_stat;	/* XNU's linux64_el0_stat[cpu][count, ticks][class] */
 static inline unsigned acct_bucket(unsigned long call) { return call >= 800 && call < 800 + ACCT_N - 1 ? call - 800 : ACCT_N - 1; }
 static inline void acct_add(unsigned long call, u64_t ticks)
@@ -1578,8 +1606,12 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
  */
 static volatile const unsigned long *xnu_dbg;
 static void *monitor;
+#ifdef XNU_EARLY_IMAGE
+static int monitor_cpu = -1;
+#else
 static int monitor_cpu = -2;	/* -2: the first Linux CPU XNU does not run on; -1: no monitor */
-module_param(monitor_cpu, int, 0444);
+#endif
+xnu_boot_param(monitor_cpu, int, 0444);
 
 static char *put_dec(char *p, unsigned long v)
 {
@@ -1595,7 +1627,7 @@ static void put_hex(char **p, unsigned long v) { for (int i = 44; i >= 0; i -= 4
 /* XNU's counters (enum linux64_counter) every 2 s for the first 3 minutes, then every 20 s */
 /* writing 1 asks XNU for a dump of its threads at its next idle (/sys/module/xnu/parameters/dump_threads) */
 static int dump_threads;
-module_param(dump_threads, int, 0644);
+xnu_boot_param(dump_threads, int, 0644);
 
 /* perf=1: per 2 s, each call kind's share of the interval in permille of one CPU, its count, and disk bytes */
 static void acct_report(void)
@@ -1722,13 +1754,11 @@ static int monitor_fn(void *arg)
 /* The framebuffer to fb_dump every fb_dump_ms (a host thread: plain Linux context, XNU keeps running on its CPU).
  * Writes an 8-byte little-endian sequence counter at offset FB_SIZE (odd while writing, even when complete) so a
  * reader mapping the file can reject half-written frames without breaking tools that read only 0..FB_SIZE. */
-static void *fb_thread;
+static void *fb_thread, *fb_file;
 static int fb_fn(void *arg)
 {
-	void *f = fki_file_open(fb_dump, 1, 0);
+	void *f = arg;
 	u64_t seq = 0;
-	(void)arg;
-	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
 		fki_msleep(fb_dump_ms);
 		seq++;
@@ -1739,7 +1769,6 @@ static int fb_fn(void *arg)
 		seq++;
 		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
 	}
-	fki_file_close(f);
 	return 0;
 }
 
@@ -2314,8 +2343,16 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor_cpu = host_cpu;
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
-		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
-			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va) {
+			/* Open in the loader task: Android GKI resolves fd:N in its descriptor table. */
+			fb_file = fki_file_open(fb_dump, 1, 0);
+			if (!fb_file) {
+				logs("xnu: cannot open fb_dump (provide a writable backing file)");
+			} else {
+				fb_thread = fki_thread_start(fb_fn, fb_file, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+				if (!fb_thread) logs("xnu: cannot start framebuffer dump thread");
+			}
+		}
 	}
 	{
 		u64_t a_kf = macho_sym(&img, "_linux64_kernel_fault");
@@ -2427,6 +2464,12 @@ static int run_m2b(void)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
 	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
+	/* Probe this image's window before allocating; reacquire the current table at installation below. */
+	{
+		unsigned long long *l1; fki_u64 l1pa;
+		int err = fki_window_l1(XNU_WINDOW_BASE, &l1, &l1pa);
+		if (err) { logkv("xnu: host cannot provide L1 for the image window, err", (u64_t)err); return err; }
+	}
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
 	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
 	int err = fki_contig_alloc(want, &img.region);
@@ -2457,7 +2500,7 @@ static int run_m2b(void)
 	}
 	unsigned long long *l1; fki_u64 l1pa;
 	err = fki_window_l1(XNU_WINDOW_BASE, &l1, &l1pa);
-	if (err) { logs("xnu: no L1 table for the top window"); return err; }
+	if (err) { logkv("xnu: cannot reacquire L1 for the image window, err", (u64_t)err); return err; }
 	unsigned idx = (XNU_WINDOW_BASE >> 30) & 511;
 	logkv("xnu: top window L1 table at phys", l1pa);
 	logkv("xnu: L1 slot", idx);
@@ -2560,6 +2603,8 @@ static void xnu_cleanup(void)
 	if (blob) { fki_blob_put(blob); blob = 0; }
 	if (rd_blob) { fki_blob_put(rd_blob); rd_blob = 0; }
 	if (tc_blob) { fki_blob_put(tc_blob); tc_blob = 0; }
+	/* enter_arm_init stops fb_thread before returning; the loader owns the file even if it never ran. */
+	if (fb_file) { fki_file_close(fb_file); fb_file = 0; }
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
 	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }
@@ -2570,6 +2615,33 @@ static void xnu_cleanup(void)
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
 }
 
+static int probe_fki(void)
+{
+	unsigned long caps = fki_caps();
+	fki_u64 hz;
+	int err;
+
+	logkv("xnu: FKI version", FKI_VERSION);
+	logkv("xnu: FKI caps", caps);
+	if (!(caps & FKI_CAP_PAC)) {
+		logs("xnu: FKI probe requires FKI_CAP_PAC");
+		return -95;
+	}
+	hz = fki_counter_frequency();
+	logkv("xnu: FKI timer frequency", hz);
+	if (!hz) {
+		logs("xnu: FKI probe requires a nonzero timer frequency");
+		return -22;
+	}
+	err = fki_random_wait();
+	if (err) { logkv("xnu: FKI probe random readiness failed, err", (u64_t)err); return err; }
+	err = fki_chan_open(CONSOLE_CHAN);
+	if (err) { logkv("xnu: FKI probe console open failed, err", (u64_t)err); return err; }
+	fki_chan_close(CONSOLE_CHAN);
+	logs("xnu: FKI probe passed; no XNU kernel entered");
+	return 0;
+}
+
 static int __init xnu_init(void)
 {
 	const void *data; unsigned long size;
@@ -2578,6 +2650,56 @@ static int __init xnu_init(void)
 
 	if (fki_version() != FKI_VERSION)
 		return -22;
+	if (probe_only != 0 && probe_only != 1) {
+		logs("xnu: probe_only must be 0 or 1");
+		return -22;
+	}
+#ifdef XNU_EARLY_IMAGE
+	if (early_test != 0 && early_test != 1) {
+		logs("xnu: early_test must be 0 or 1");
+		return -22;
+	}
+	if (early_test && probe_only) {
+		logs("xnu: early_test and probe_only conflict");
+		return -22;
+	}
+#endif
+	if (probe_only)
+		return probe_fki();
+#ifdef XNU_EARLY_IMAGE
+	if (!early_test) {
+		logs("xnu: specify early_test=1 or probe_only=1");
+		return -22;
+	}
+	if (mode != 2 || cpus != 1 || ram_mb != 256 || kmax != 1 || fb_width != 0 || vm16k != 1) {
+		logs("xnu: early test requires mode=2 cpus=1 ram_mb=256 kmax=1 fb_width=0 vm16k=1");
+		return -22;
+	}
+	if (image || ramdisk || trustcache || hostdisk || hostdisk_rw || disk || keystore || input_in || fb_dump ||
+	    bootargs || root_uuid || boot_uuid || preboot_uuid || idle_max || stop_run || assert_fatal || xo_compat ||
+	    *el0_fips_sha256 || quiet_console != 1 || fb_height != 800 || fb_dump_ms != 1000 ||
+	    x_strcmp(model, "VirtualMac2,1") || x_strcmp(soc_name, "Apple Virtual") || ecpus || gpu_model ||
+	    serial || dram_type || dram_vendor || disk_medium || ecid || park_secondaries || perf ||
+	    monitor_cpu != -1 || dump_threads) {
+		logs("xnu: early test rejects image overrides and unrelated boot options");
+		return -22;
+	}
+	if ((fki_caps() & (FKI_CAP_PAC | FKI_CAP_EL0)) != FKI_CAP_PAC) {
+		logs("xnu: early test requires EL1 with PAC");
+		return -95;
+	}
+#endif
+#if defined(CONFIG_CFI_CLANG) || defined(CONFIG_CFI)
+	/* Foreign Mach-O functions have no Linux CFI type information. */
+	if (mode == 1) {
+		logs("xnu: mode=1 unsupported with CFI: foreign functions lack Linux CFI types");
+		return -95;
+	}
+#endif
+	if ((ramdisk && hostdisk) || ((ramdisk || hostdisk) && root_uuid && *root_uuid)) {
+		logs("xnu: ramdisk, hostdisk and nonempty root_uuid are mutually exclusive");
+		return -22;
+	}
 	/* (up to 65536 was taken, and the hosted kernel panicked on the memory once the host had found it) */
 	if (ram_mb <= 0 || (u64_t)ram_mb << 20 >= XNU_MEM_MAX) {
 		logkv("xnu: ram_mb must be 1 or more, and less than (MiB)", XNU_MEM_MAX >> 20);
@@ -2629,8 +2751,19 @@ static int __init xnu_init(void)
 		if (!hd_file) { logs("xnu: cannot open the host disk"); err = -2; goto fail; }
 		logkv("xnu: host disk bytes", hd_size);
 	}
+#ifdef XNU_EARLY_IMAGE
+	data = xnu_early_start;
+	size = (unsigned long)xnu_early_end - (unsigned long)xnu_early_start;
+	if (size < sizeof(struct mh64) || ((const struct mh64 *)data)->magic != MH_MAGIC_64 ||
+	    ((const struct mh64 *)data)->cputype != 0x0100000c || ((const struct mh64 *)data)->filetype != 2) {
+		logs("xnu: early image must be an arm64 bare Mach-O executable");
+		err = -8;
+		goto fail;
+	}
+#else
 	err = fki_blob_get(image, &data, &size, &blob);
 	if (err) { logkv("xnu: cannot read image, err", (u64_t)err); goto fail; }
+#endif
 	/*
 	 * run_m2a's region (every mode but 1 and 3): the image, room for the boot data build_boot puts after it (run_m2b's
 	 * sum), then ram_mb. The RAM alone left a RAM disk or a framebuffer larger than it to be written past the region.
@@ -2654,6 +2787,14 @@ static int __init xnu_init(void)
 	err = mode == 1 ? run_m1() : mode == 3 ? (el0_mode ? run_m2b_el0() : run_m2b()) : run_m2a();
 	if (err)
 		goto fail;
+#ifdef XNU_EARLY_IMAGE
+	if (kcount != 1) {
+		logs("xnu: early test failed; first kprintf not observed");
+		err = -5;
+		goto fail;
+	}
+	logs("xnu: early test passed; first kprintf observed");
+#endif
 	return 0;
 
 fail:
@@ -2663,7 +2804,8 @@ fail:
 
 static void __exit xnu_exit(void)
 {
-	xnu_cleanup();
+	if (!probe_only)
+		xnu_cleanup();
 }
 
 module_init(xnu_init);

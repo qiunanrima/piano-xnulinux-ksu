@@ -1,0 +1,6 @@
+id=xnulinux_diagnostics
+name=xnulinux Host Diagnostics
+version=1.0
+versionCode=1
+author=xnulinux
+description=Read-only Android GKI host diagnostics. Execute manually; no boot actions or module payloads.

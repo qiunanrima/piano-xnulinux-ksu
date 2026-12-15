@@ -550,6 +550,80 @@ jobs:
           assert b'-Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a' in mdef
           assert b'LD_KERNEL_LIBS\t   = -lcc_kext' in mdef
           assert b'LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel' in mdef
+
+          # Official target-only export hunk from the upstream patch. The second patch would duplicate this kernel entry.
+          board_mk = apple/'pexpert/pexpert/arm64/Makefile'
+          assert sha(board_mk.read_bytes())=='17da6921d25ccae15182f735cbd1143b24d957b335497e917ca8b78a76743685'
+          run(['git','apply','--include=pexpert/pexpert/arm64/Makefile','-'],input=p1,cwd=apple)
+          assert sha(board_mk.read_bytes())=='7c51f2c34fd0711b58184ad0fdbc5064d38d169b32ce1261c39e98965b3f9919'
+          assert sha((apple/'osfmk/conf/files.arm64').read_bytes())=='50baa4125c35578069773388c95aafbce60479a2c1ebf44b82c64db034fa51ad'
+          print('BCM2837 kernel header export registered once; stock Apple arm64 source selection unchanged.')
+          # Keep -Werror. Don't pass absent include directories to Clang; log every missing public SDK directory.
+          sdk = Path(os.environ['TARGET_SDK'])
+          kp = sdk/'System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders'
+          def verified_paths(candidates):
+              flags = []
+              for p in candidates:
+                  if p.is_dir():
+                      flags.append('-I'+str(p))
+                  else:
+                      print('MISSING SDK INCLUDE DIRECTORY',p.relative_to(sdk))
+              return ' '.join(flags)
+          public_includes = verified_paths([base/'kernel-exports',sdk/'usr/local/include/kernel',sdk/'usr/local/include/iBoot',kp/'AppleFeatures'])
+          platform_includes = verified_paths([kp/'platform'])
+
+          # Validate how Apple's config generator actually interprets the board manifest.
+          import shutil
+          manifest = apple/'osfmk/conf/files.arm64'
+          original = manifest.read_text()
+          section = p1.decode().split('diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64',1)[1].split('\ndiff --git ',1)[0]
+          wanted = ['amcc_rorgn_'+name+'.c' for name in ['ppl','ppl_amcc','common','pv_ctrr']]
+          assert all(not (apple/'osfmk/arm64'/n).exists() for n in wanted)
+          assert re.search(r'^options\s+CONFIG_APPLE_AMCC\s+# <apple_amcc>',(apple/'config/MASTER').read_text(),re.M)
+          assert '-DCONFIG_APPLE_AMCC' not in args and '-DAPPLE_AMCC' not in args
+          assert {'-DNOS_ARM_ASM','-DCONFIG_PMAP_PPL','-DCONFIG_KERNEL_INTEGRITY'} <= set(args)
+          dvm = original
+          for name in wanted:
+              line = next(s for s in original.splitlines() if s.startswith('osfmk/arm64/'+name+' optional '))
+              assert '\n-'+line+'\n' in section and '\n+'+line+' apple_amcc\n' in section
+              dvm = dvm.replace(line+'\n',line+' apple_amcc\n')
+          norm = dvm.replace(' apple_amcc\n',' config_apple_amcc\n')
+          assert sum(x!=y for x,y in zip(original.splitlines(),norm.splitlines())) == 4
+          cfg0 = (out/'config.DEVELOPMENT_ARM64').read_text()
+          def selection(tag,src,positive):
+              conf = full/('manifest-'+tag)
+              shutil.copytree(apple/'osfmk/conf',conf)
+              (conf/'files.arm64').write_text(src)
+              obj = full/('selection-'+tag)
+              obj.mkdir()
+              ctl = cfg0.replace('objectdir\t"'+str(out)+'"','objectdir\t"'+str(obj)+'"')
+              assert ctl!=cfg0
+              if positive:
+                  ctl = 'options CONFIG_APPLE_AMCC\n'+ctl
+              (obj/'test.config').write_text(ctl)
+              run([gen/'config','-c',conf,'test.config'],cwd=obj)
+              generated = (obj/'Makefile').read_text()
+              actual = shlex.split(next(s.split('=',1)[1] for s in generated.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+              assert set(actual)==(set(args)|({'-DCONFIG_APPLE_AMCC'} if positive else set()))
+              units0 = set(re.findall(r'\$\(SOURCE_DIR\)/(osfmk/[^ \n\t\\]+)',generated))
+              selected = sum('osfmk/arm64/'+n in units0 for n in wanted)
+              print('PLATFORM MANIFEST',tag,'CONFIG_APPLE_AMCC',int(positive),'sources',len(units0),'AMCC sources',selected)
+              return units0,selected
+          stock0,count0 = selection('apple',original,False)
+          dvm0,count1 = selection('dvm',dvm,False)
+          dvm1,count2 = selection('dvm-control',dvm,True)
+          norm0,count3 = selection('board',norm,False)
+          norm1,count4 = selection('board-control',norm,True)
+          assert count0==4 and count1==count3==0 and count4==4
+          assert stock0==norm1 and norm0==dvm0 and stock0-norm0=={'osfmk/arm64/'+n for n in wanted}
+          print('Inputs absent in Apple release:',wanted)
+          print('The upstream condition and the normalized condition produce identical BCM2837 files; preserve every enabled option.')
+
+          # The human-facing master selector apple_amcc emits CONFIG_APPLE_AMCC; the file matcher
+          # compares option names case-insensitively, but does not remove "CONFIG_". Keep positive selection working.
+          assert sha(norm.encode())=='0cc8db2eb63e9c817d0a3a106065c69664cd2c8f1c14ccc6d32ac7492eb57142'
+          manifest.write_text(norm)
+          print('AMCC selector in the working tree: config_apple_amcc; no other source-list changes')
           pin = ['CoreEntitlements/CoreEntitlements.h','CoreEntitlements/CoreEntitlementsPriv.h',
                  'CoreEntitlements/V2/API.h','CoreEntitlements/V2/Kernel.h','CodeSignature/Entitlements.h',
                  'TrustCache/API.h','TrustedExecutionMonitor/API.h','img4/firmware.h','img4/nonce.h',
@@ -576,7 +650,8 @@ jobs:
               'ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e','RC_DARWIN_KERNEL_VERSION=25.5.0','RC_ProjectSourceVersion=12377.121.6',
               'DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX',
               'DEPLOYMENT_LINKER_FLAGS=-Wl,-ios_version_min,26.0',
-              'CFLAGS_EXTRA=-I'+str(base/'kernel-exports')+' -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1',
+              'CFLAGS_EXTRA=-DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1',
+              'INCFLAGS_SDK='+public_includes, 'INCFLAGS_PLATFORM='+platform_includes,
               'LD_KERNEL_ARCHIVES='+archives,'MAKE_SYMBOL_ALIASING='+str(adapter),
               'MIGCOM='+str(mig),'MAKEJOBS=-j4','OBJROOT='+str(objroot),'SYMROOT='+str(full/'sym'),'DSTROOT='+str(full/'dst')]
           print('XNU MAKE FLAGS',shlex.join(params))
@@ -598,7 +673,7 @@ jobs:
                           lines.append(s)
                       seen[part] += 1
               print('XNU MAKE DIAGNOSTICS',phase,len(seen),'distinct;',sum(seen.values()),'total')
-              for s in lines[:42]:
+              for s in lines[:64]:
                   print('MAKE ISSUE',s[:340])
               for pattern in (r"'([^']+)' file not found",r'"([^"]+)" file not found',r'Unable to locate ([^\s]+)',r"No rule to make target [^A-Za-z./]([^',]+)"):
                   count = collections.Counter(re.findall(pattern,text))
@@ -612,6 +687,10 @@ jobs:
           print('XNU PHASE CODES',status)
           hdrs = [p for p in (objroot/'EXPORT_HDRS').rglob('*') if p.is_file()]
           print('XNU EXPORTED HEADERS',len(hdrs))
+          exported_board = objroot/'EXPORT_HDRS/pexpert/pexpert/arm64/BCM2837.h'
+          if not status['exporthdrs']:
+              assert exported_board.is_file() and exported_board.stat().st_size > 800
+              print('XNU BOARD EXPORT verified',exported_board.stat().st_size,sha(exported_board.read_bytes()))
           builddir = objroot/'DEVELOPMENT_ARM64_BCM2837'
           for f in ('_symbol_aliasing.h','_posix_availability.h','xnuVersion','config','mach_assert.h','meta_features.h','Makefile'):
               chosen = [p for p in objroot.rglob(f) if p.is_file()]
@@ -636,6 +715,15 @@ jobs:
                   print('MAKE FILELIST',str(p.relative_to(objroot)),len(p.read_bytes().splitlines()))
           kernel = builddir/'mach.development.bcm2837.unstripped.noctf'
           print('XNU FINAL TARGET',kernel.name,'exists',kernel.is_file())
+          official = builddir/'osfmk/DEVELOPMENT/Makefile'
+          if official.exists():
+              text = official.read_text()
+              actual = shlex.split(next(s.split('=',1)[1] for s in text.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+              selected = set(re.findall(r'\$\(SOURCE_DIR\)/(osfmk/[^ \n\t\\]+)',text))
+              print('APPLE MAKE CHECK',len(actual),'defines;',len(selected),'osfmk sources; flags identical',set(actual)==set(args))
+              print('APPLE MAKE CRITICAL OPTIONS',sorted(a for a in actual if any(k in a for k in ('INTEGRITY','PMAP_PPL','CONFIG_APPLE_AMCC','SIGNING'))))
+              assert selected==norm0 and {'-DCONFIG_PMAP_PPL','-DCONFIG_KERNEL_INTEGRITY'}<=set(actual)
+
           if any(status.values()):
               raise SystemExit('Apple XNU make did not pass. The verified public archives are not a kernel.')
           assert kernel.is_file()

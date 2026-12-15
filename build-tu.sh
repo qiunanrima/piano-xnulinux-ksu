@@ -60,10 +60,25 @@ mkdir -p "$exports/san"
 for name in kasan.h kasan-classic.h kasan-tbi.h ubsan_minimal.h memintrinsics.h; do
   install -m 644 "$src/san/memory/$name" "$exports/san/$name"
 done
+# Read the exact upstream config generator output; do not evaluate shell/Make text.
+python3 - "$out/Makefile" "$work/defines.nul" <<'PY'
+import pathlib, re, shlex, sys
+makefile = pathlib.Path(sys.argv[1]).read_text()
+line = re.search(r'^export CONFIG_DEFINES\s*=([^
+]*)$', makefile, re.MULTILINE)
+assert line, "Generated Makefile has no CONFIG_DEFINES"
+args = shlex.split(line[1], posix=False)
+assert args and all(re.fullmatch(r'-D[A-Za-z_][A-Za-z0-9_]*(?:=.*)?', a) for a in args)
+assert any(a.startswith('-DCONFIG_SCHED_TIMESHARE_CORE') for a in args), "Official VMAPPLE MacOSX config did not select expected scheduler"
+pathlib.Path(sys.argv[2]).write_bytes(b''.join(a.encode() + b'\0' for a in args))
+PY
+mapfile -d '' config_defines < "$work/defines.nul"
+printf 'Apple-generated CONFIG_DEFINES: %s arguments\n' "${#config_defines[@]}"
+install -m 644 "$src/san/coverage/kcov_data.h" "$exports/san/kcov_data.h"
 set +e
 clang-19 --target=arm64e-apple-macosx15.0 -march=armv8.5a+sme2 -std=gnu11 -ffreestanding -nostdlibinc \
   -DKERNEL -DKERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DMACH_KERNEL_PRIVATE -DPRIVATE \
-  -DDEVELOPMENT=1 -DDEBUG=0 -DARM64_BOARD_CONFIG_VMAPPLE -DXNU_PLATFORM_MacOSX -DMACH_KERNEL -include "$out/meta_features.h" \
+  "${config_defines[@]}" -DDEVELOPMENT=1 -DDEBUG=0 -DARM64_BOARD_CONFIG_VMAPPLE -DXNU_PLATFORM_MacOSX -DMACH_KERNEL -include "$out/meta_features.h" \
   -I"$out" -I"$src" -I"$src/osfmk" -I"$src/bsd" -I"$src/pexpert" \
   -I"$src/libkern" -I"$src/iokit" -I"$src/EXTERNAL_HEADERS" -I"$src/osfmk/libsa" -I"$exports" \
   -c "$src/osfmk/arm64/arm_vm_init.c" -o "$work/arm_vm_init.o"

@@ -41,6 +41,7 @@ jobs:
               n=len(re.findall(pattern,s,re.I))
               if n: print(f"{name} {category}: {n}")
           PY
+              if [ "$name" = native_kexts ]; then grep -E '^KEXT_STEP=[0-9][0-9]$' "$work/$name.log" | tail -1 || true; fi
               echo "FAIL $name (exit $rc)"
               return "$rc"
             fi
@@ -115,7 +116,6 @@ jobs:
           stage xnu_environment python3 scripts/setup-env.py x12377
           stage board_sources python3 scripts/setup-env.py sources --part kernel
           stage xnu_kernel python3 scripts/product.py kernel
-          stage native_kexts python3 scripts/product.py kexts
           stage ipsw_tool python3 scripts/setup-env.py sources --part inputs
           profile=configs/macos-27.2-26B123.json
           inputdir=out/verified-26B123
@@ -125,6 +125,14 @@ jobs:
           mkdir -p out/kc
           stage decode_kc toolchains/ipsw/ipsw img4 im4p extract -o out/kc/kc27.bin "$inputdir/kernelcache.release.vma2"
           echo "01332067965f721b7e6984348510b717ff346d253d7639212dcd9f6c6161afaf  out/kc/kc27.bin" | sha256sum -c
+          stage native_kexts python3 - <<'PY'
+          import runpy
+          ns=runpy.run_path('scripts/product.py', run_name='ci_kext_runner')
+          cfg,env=ns['load_config']('k27')
+          for i,cmd in enumerate(cfg['kexts'],1):
+              print(f'KEXT_STEP={i:02d}',flush=True)
+              ns['run'](cmd,env)
+          PY
           stage link_kc python3 scripts/product.py kc
           python3 - <<'PY'
           import hashlib, pathlib, struct

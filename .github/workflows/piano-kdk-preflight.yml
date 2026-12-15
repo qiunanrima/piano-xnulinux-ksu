@@ -1,66 +1,986 @@
-name: Piano SDK and KDK preflight
+name: XNU full build with KDK 25F84
 on:
   push:
     branches: ['build/piano-kdk-preflight']
 permissions: {}
 jobs:
-  preflight:
+  compile:
     if: github.repository == 'qiunanrima/piano-xnulinux-ksu' && github.ref == 'refs/heads/build/piano-kdk-preflight'
     runs-on: macos-26
-    timeout-minutes: 4
+    timeout-minutes: 55
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
-      EXPECTED_SDK: '26.5'
-      EXPECTED_KDK: '25F84'
-      KDKROOT: ${{ vars.PIANO_KDKROOT }}
     steps:
-      - name: Check iPhoneOS SDK and compile a small arm64e object
+      - name: Verify and unpack KDK 25F84 in temporary runner storage
         shell: bash
         run: |
           set -euo pipefail
-          sw_vers
+          kit="$(mktemp -d "$RUNNER_TEMP/piano-kdk.XXXXXXXX")"
+          mkdir "$kit/mount"
+          trap 'hdiutil detach "$kit/mount" >/dev/null 2>&1 || true' EXIT
+          curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 2 --connect-timeout 20 --max-time 480 --max-filesize 1179469172 --output "$kit/kit.dmg" 'https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg'
+          test "$(stat -f '%z' "$kit/kit.dmg")" -eq 1179469172
+          printf '%s  %s\n' 'faef4393becf65c88a2791770904909babf1826d23d2ea478bf878a6417851ab' "$kit/kit.dmg" | shasum -a 256 -c - >/dev/null
+          echo 'KDK_DMG_SHA256=verified'
+          hdiutil attach -readonly -nobrowse -mountpoint "$kit/mount" "$kit/kit.dmg" >/dev/null
+          test -f "$kit/mount/KernelDebugKit.pkg"
+          pkgutil --check-signature "$kit/mount/KernelDebugKit.pkg" >"$kit/signature.log" 2>&1 || { echo 'KDK package signature validation failed'; exit 1; }
+          grep -Eiq 'Apple (Software Update|Root CA)' "$kit/signature.log" || { echo 'KDK signer chain did not match Apple'; exit 1; }
+          echo 'KDK_PACKAGE_SIGNATURE=verified'
+          pkgutil --expand-full "$kit/mount/KernelDebugKit.pkg" "$kit/expanded" >"$kit/expand.log" 2>&1 || { echo 'KDK package extraction failed'; exit 1; }
+          printf 'PIANO_KDK_EXPANDED=%s\n' "$kit/expanded" >>"$GITHUB_ENV"
+      - name: Build and link XNU ARM64e BCM2837
+        shell: bash
+        run: |
+          set -euo pipefail
           xcodebuild -version
-          SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
-          echo "TARGET_SDK_VERSION=$SDK_VERSION"
-          test "$SDK_VERSION" = "$EXPECTED_SDK"
-          printf '%s\n' '#include <sys/types.h>' 'int piano_sdk_probe(void) { return sizeof(off_t); }' |
-            xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot "$SDKROOT" -mkernel -x c -c -o "$RUNNER_TEMP/piano-sdk-probe.o" -
-          file "$RUNNER_TEMP/piano-sdk-probe.o"
-          echo 'SDK_COMPILE=passed'
-      - name: Check exact 25F84 public mirror (HTTP metadata only)
-        shell: bash
-        env:
-          KDK_MIRROR_URL: https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg
-        run: |
-          set -euo pipefail
-          http_status="$(curl --head --location --fail --silent --show-error --max-time 30 --proto '=https' --proto-redir '=https' --output /dev/null --write-out '%{http_code}' "$KDK_MIRROR_URL")"
-          echo "KDK_MIRROR_HEAD_HTTP=$http_status"
-          test "$http_status" = 200
-      - name: Check exact KDK without downloading or publishing it
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          if [[ -z "${KDKROOT:-}" ]]; then
-            candidates=(/Library/Developer/KDKs/KDK_*_"${EXPECTED_KDK}".kdk)
-            if (( ${#candidates[@]} != 1 )); then
-              echo "::error::Expected one local KDK for $EXPECTED_KDK; found ${#candidates[@]}. No kernel compilation was started."
-              exit 1
-            fi
-            KDKROOT="${candidates[0]}"
-          fi
-          [[ -d "$KDKROOT" && "$(basename "$KDKROOT")" == KDK_*_"$EXPECTED_KDK".kdk ]] || {
-            echo "::error::The supplied KDKROOT must identify the expected build $EXPECTED_KDK."
-            exit 1
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 26.5
+          export HOST_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          export TARGET_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export HOST_CC="$(xcrun --sdk macosx --find clang)"
+          export TARGET_CC="$(xcrun --sdk iphoneos --find clang)"
+          "$TARGET_CC" --version
+          export PATH="$(dirname "$(xcrun --find unifdef)"):$PATH"
+          cd "$(mktemp -d "$RUNNER_TEMP/bcm-mig.XXXXXXXX")"
+          python3 -IBu - <<'PY'
+          """Full checked public XNU source plus required board archives. No checkout, token, third-party SDK, or uploaded artifacts."""
+          from pathlib import Path
+          import concurrent.futures as cf
+          import json, hashlib, io, os, re, shlex, struct, subprocess as sp, sys, tarfile
+
+          assert sys.flags.optimize == 0
+          base = Path.cwd()
+          apple = base / 'xnu'
+          out = base / 'obj/DEVELOPMENT'
+          gen = base / 'obj/SETUP/config'
+          for p in (out, gen, base / 'mach', base / 'device', base / 'install/mach', base / 'objects'):
+              p.mkdir(parents=True)
+          host = [os.environ['HOST_CC'], '-isysroot', os.environ['HOST_SDK']]
+          target = [os.environ['TARGET_CC'], '-isysroot', os.environ['TARGET_SDK'], '-target', 'arm64e-apple-ios26.0']
+          def run(args, **kw):
+              return sp.run([str(a) for a in args], check=True, **kw)
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          def fetch(repo, ref, digest):
+              url = 'https://codeload.github.com/' + repo + '/tar.gz/' + ref
+              run(['curl', '-fLsS', '--proto', '=https', '--retry', '3', '--max-time', '120', '-o', 'dist.tgz', url])
+              data = Path('dist.tgz').read_bytes()
+              assert sha(data) == digest, (repo, sha(data))
+              print('SOURCE', repo, ref, digest)
+              return tarfile.open(fileobj=io.BytesIO(data), mode='r:gz')
+          def extract(t, dest, take):
+              for m in t:
+                  if not m.isfile():
+                      continue
+                  key = m.name.split('/', 1)[1]
+                  assert key and not key.startswith('/') and '..' not in key.split('/')
+                  if take(key):
+                      path = dest / key
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      with path.open('xb') as f:
+                          f.write(t.extractfile(m).read())
+                      if m.mode & 0o111:
+                          path.chmod(0o755)
+
+          with fetch('apple-oss-distributions/xnu', 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f',
+                     '577f4a220304296332e28c802779e7b5e6a27a46812315aacf61c0269a03e12a') as t:
+              extract(t, apple, lambda k: True)
+          assert len([p for p in apple.rglob('*') if p.is_file()]) == 6113
+
+          # Recover the upstream board archive sources and the DriverKit header set used by the same target.
+          def prepare_board(t):
+              lock = {}
+              header_count = 0
+              patches_driver = {}
+              for m in t:
+                  if not m.isfile():
+                      continue
+                  k = m.name.split('/',1)[1]
+                  if k == 'configs/env.lock.json':
+                      lock = json.loads(t.extractfile(m).read())['git']
+                  if k.startswith('patches/drivers/Arm') and k.endswith('.patch'):
+                      patches_driver[Path(k).stem] = t.extractfile(m).read()
+                  if re.fullmatch(r'k27/iig/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/DriverKit/[A-Za-z0-9_]+\.h',k):
+                      p = base/'iig/DriverKit'/Path(k).name
+                      p.parent.mkdir(parents=True,exist_ok=True)
+                      with p.open('xb') as f:
+                          f.write(t.extractfile(m).read())
+                      header_count += 1
+              print('DroidVM pinned IIG headers, not locally regenerated:',header_count)
+              assert header_count == 18
+              plan = {
+                  'ArmCpu':('1951cc8444b340d7d8879e9418220cf29eb711d7','aa1626fe6d7526b566c9d31c65541c12985bbaaa4bb5e3b9f3b1279270706b15',
+                            'arm64-assembly 12377-boot-interrupt idle-wfi park-wfi-latency spi-controller msi-affinity spi-attach-startup'),
+                  'ArmDTPlatform':('0d544705c2e89725caabc0542bb96bc8febd8c70','22ea7c3b1f8ddb3e0b296285ede07978bd24bae592b64ec50414698b248eaf61',
+                                   'pl030-rtc power-hierarchy')
+              }
+              for name,(ref,digest,series) in plan.items():
+                  repo = 'UniXNU/'+name
+                  assert lock[name]['commit']==ref and lock[name]['url']=='https://github.com/'+repo+'.git'
+                  dst = base/'drivers'/name
+                  with fetch(repo,ref,digest) as src:
+                      extract(src,dst,lambda k:k==name+'.cpp')
+                  for suffix in series.split():
+                      patch = patches_driver[name+'-'+suffix]
+                      assert patch.startswith(('--- a/'+name+'.cpp\n+++ b/'+name+'.cpp\n').encode())
+                      run(['git','apply','--include='+name+'.cpp','-'],cwd=dst,input=patch)
+                  patched = sha((dst/(name+'.cpp')).read_bytes())
+                  assert patched == {'ArmCpu':'bd2d49e8f7e5fac7edb3df8ea914986ca780f6535c26c94052dc0f75e6e86e01',
+                                     'ArmDTPlatform':'0bfda688d171e26f0d2272dcd69d23d40f2f979d6c8781ac82fc42c3622de639'}[name]
+                  print('BOARD INPUT',name,patched)
+
+          with fetch('Droid-VM/macOS-DroidVM','524d27bf57ae92375aa39e3a81e11727c08973ff',
+                     '7083ed950795b6b5db567a1650b20e2064e383efd5f3302950ef61cb9348badf') as t:
+              patches = {m.name:t.extractfile(m).read() for m in t if m.isfile() and '/patches/xnu-12377/00' in m.name}
+
+              board_recipe = next(t.extractfile(m).read().decode() for m in t if m.name.endswith('/k27/x12377/build-kernel.sh'))
+              prepare_board(t)
+
+          # Only target-selection and CPU headers; preserve the original XNU pointer authentication definitions.
+          expected = {
+              'config/MASTER': '3df8d392f00be6c18f8eb4d70531a1160de404c6af58327da699236ffcc94d7a',
+              'config/MASTER.arm64.bcm2837': 'c899f1bfd990392f4224e976c2d0753bfad8d41452af574848107805ceb12554',
+              'osfmk/arm64/proc_reg.h': 'cbebe7902a9004ccfc48dd1094708a0d4fa1a36f0730d01a4483c0055314b16c',
+              'pexpert/pexpert/arm64/BCM2837.h': '44a5064342865e4145ab531f0c8505e4ac9f2e4e735edbc5f0b7981da7b834e3',
+              'pexpert/pexpert/arm64/board_config.h': 'c5a12258a2d284db26325d4693cef5df583cbbe07ac984694b940c034868a8a4',
+              'libkern/os/base.h': 'a671fc6fc89d3b1bf40bb8580fa8fd6be02e422c5a7453cf9c182e463d1bc240'
           }
-          private_headers="$KDKROOT/System/Library/Frameworks/Kernel.framework/PrivateHeaders"
-          missing=0
-          for name in TrustCache/API.h CoreEntitlements/V2/API.h CoreEntitlements/V2/Kernel.h CodeSignature/Entitlements.h TrustedExecutionMonitor/API.h; do
-            if [[ ! -f "$private_headers/$name" ]]; then
-              echo "::error::Missing $name in the KDK private headers"
-              missing=1
-            fi
-          done
-          test "$missing" -eq 0
-          echo 'KDK_PATHS=present (not a signature or ABI test)'
+          allowed = list(expected)[:5]
+          for name, patch in sorted(patches.items()):
+              if any(('diff --git a/'+p+' b/'+p).encode() in patch for p in allowed):
+                  run(['git', 'apply', *['--include='+p for p in allowed], '-'], cwd=apple, input=patch)
+          for name, digest in expected.items():
+              assert sha((apple/name).read_bytes()) == digest, name
+          assert 'authenticates-null-values' in (apple/'libkern/os/base.h').read_text()
+          exports = base/'exported/san'
+          exports.mkdir(parents=True)
+          for parent, names in [('memory','kasan kasan-classic kasan-tbi ubsan_minimal memintrinsics'),
+                                ('coverage','kcov kcov_data kcov_ksancov kcov_ksancov_data kcov_stksz kcov_stksz_data')]:
+              for name in names.split():
+                  f = name+'.h'
+                  (exports/f).write_bytes((apple/'san'/parent/f).read_bytes())
+
+          def parser_build(src, wd, stem, lexer):
+              run(['bison','-y','-d','-o',stem+'.c',src/'parser.y'], cwd=wd)
+              header = ['--header-file=lexer.yy.h'] if stem == 'parser' else []
+              run(['flex', *header,'-o',lexer+'.c',src/('lexer.l' if stem == 'parser' else 'lexxer.l')], cwd=wd)
+          setup = apple/'SETUP/config'
+          assert sha((setup/'doconf').read_bytes()) == 'e56adddb1011213afd1328a782a5df517f1a42a2e9bc8aadd8ffa7220b3550e6'
+          parser_build(setup, gen, 'parser', 'lexer.yy')
+          files = 'externs main mkheaders mkioconf mkmakefile openp searchp'.split()
+          run([*host, '-std=gnu11','-DYY_NO_INPUT','-I'+str(setup),'-I.',
+               *[setup/(f+'.c') for f in files],'lexer.yy.c','parser.c','-o','config'],cwd=gen)
+          env = dict(os.environ, OBJROOT=str(base/'obj'), SRCROOT=str(apple), SOURCE=str(apple/'osfmk/conf'))
+          run(['tcsh','-f',setup/'doconf','-verbose','-c','-cpu','arm64','-soc','bcm2837','-platform','iPhoneOS',
+               '-d',out,'-s',apple/'osfmk/conf','-m',apple/'config','DEVELOPMENT'],cwd=out,env=env)
+          make = (out/'Makefile').read_text()
+          args = shlex.split(next(s.split('=',1)[1] for s in make.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+          assert len(args) == 167 and all(re.fullmatch(r'-D[A-Za-z_][A-Za-z0-9_]*(?:=.*)?', s) for s in args)
+          assert {'-DCONFIG_KERNEL_INTEGRITY','-DCONFIG_FIRMLINKS','-DCONFIG_SCHED_TIMESHARE_CORE'}.issubset(args)
+          assert sha((out/'mach_assert.h').read_bytes()) == 'a39983b09d4fab2f28a22ecaa9c8da5d4b991552aa9302967aa300d596ceb179'
+          assert sha((out/'meta_features.h').read_bytes()) == 'b0a90e647e223a142f41a89f8f002df17303ca848c4c0efbd66d83c17db684f5'
+          units = sorted(set(re.findall(r'\./(mach/[a-zA-Z0-9_]+_(?:server|user)\.c)\b',make)))
+          units += sorted(set(re.findall(r'\./(device/[a-zA-Z0-9_]+_(?:server|user)\.c)\b',make)))
+          assert len(units) == 33 and sha(('\n'.join(units)+'\n').encode()) == '12152d16e75ddeb0c6fe82c6c64f29f36ecd6d7f3c30d4f795316670752cde68'
+          print('CONFIG DEVELOPMENT ARM64 BCM2837:',len(args),'defines;',len(units),'selected MIG C files')
+
+          with fetch('apple-oss-distributions/bootstrap_cmds','c71d2d72f48995baaea76148f61002e5299841de',
+                     '4a6c42cc5b396f68c840853959a2b19c3a100f23b26c2dc485b441313744bc0b') as t:
+              extract(t, base, lambda k:k.startswith('migcom.tproj/') and k.endswith(('.c','.h','.l','.y')))
+          msrc = base/'migcom.tproj'
+          parser_build(msrc, gen, 'y.tab', 'lexxer')
+          mig = gen/'migcom'
+          files = 'error global header mig routine server statement string type user utils'.split()
+          run([*host, '-std=gnu11','-O2','-I'+str(msrc),'-I.','-include','sys/types.h',
+               '-DMIG_VERSION="bootstrap_cmds-138"', *[msrc/(f+'.c') for f in files],
+               'y.tab.c','lexxer.c','-o',mig], cwd=gen)
+          run([mig,'-version'])
+
+          inc = ['-I'+str(apple/p) for p in ('osfmk','EXTERNAL_HEADERS','bsd','pexpert','libkern','iokit')]
+          pp = target + ['-nostdlibinc','-ffreestanding','-E','-x','c','-D__MACH30__','-DMACH_KERNEL_PRIVATE',
+                         '-DAPPLE','-DKERNEL','-DKERNEL_PRIVATE','-DXNU_KERNEL_PRIVATE','-DPRIVATE','-D__MACHO__=1',
+                         '-Dvolatile=__volatile','-DXNU_KERN_EVENT_DATA_IS_VLA','-DCURRENT_MACHINE_CONFIG_LC=bcm2837',
+                         '-DXNU_TARGET_OS_OSX=1', *inc]
+          def generate(source, flags, options, cwd):
+              text = run([*pp,*flags,apple/'osfmk'/source], capture_output=True).stdout
+              run([mig,'-novouchers',*options],input=text,cwd=cwd)
+          mk = (apple/'osfmk/mach/Makefile').read_text()
+          mach = base/'mach'
+          for var, kind, count in [('MIG_KSSRC','server',20), ('MIG_KUSRC','user',21)]:
+              part = mk.split(var+' =',1)[1].split('\n\n',1)[0]
+              names = re.findall(r'([a-zA-Z0-9_]+)_'+kind+r'\.c\b',part)
+              assert len(names) == len(set(names)) == count
+              for name in names:
+                  if kind == 'server':
+                      flags = ['-DKERNEL_SERVER=1']
+                      options = ['-mach_msg2','-user','/dev/null','-header','/dev/null','-server',name+'_server.c','-sheader',name+'_server.h']
+                  else:
+                      flags = ['-DKERNEL_USER=1','-DEXC_SERVER_AUDITTOKEN=1','-DMACH_EXC_SERVER_AUDITTOKEN=1']
+                      options = ['-maxonstack','1024','-user',name+'_user.c','-header',name+'.h','-server','/dev/null','-sheader','/dev/null']
+                  generate('mach/'+name+'.defs',flags,options,mach)
+          generated = sorted(mach.iterdir())
+          assert len(generated) == 82
+          digest = sha(''.join(sha(p.read_bytes())+'  '+p.name+'\n' for p in generated).encode())
+          print('MIG output manifest',digest,'matches Linux baseline:',digest == 'c41174f387adff08aff4528bfcc89912044660137466c527c13e3f19ae12b974')
+          generate('mach/task.defs',[],['-user','/dev/null','-server','/dev/null','-header','install/mach/task.h'],base)
+          generate('device/device.defs',['-DKERNEL_SERVER=1'],['-user','/dev/null','-header','/dev/null','-mach_msg2',
+                   '-sheader','device/device_server.h','-server','device/device_server.c'],base)
+          audit = apple/'tools/vm_sanitize_enforcement.py'
+          assert sha(audit.read_bytes()) == 'ec974abf15f1287e3476bcb1c0a17080e5b5ae7f3b74adb5501ad5eacca46ed5'
+          run([sys.executable,'-IB',audit,*sorted(p.name for p in mach.glob('*_server.c'))],cwd=mach)
+          print('XNU VM sanitizer enforcement finished')
+          incs = [out,apple,apple/'osfmk',apple/'bsd',apple/'pexpert',apple/'libkern',apple/'iokit',
+                  apple/'EXTERNAL_HEADERS',apple/'osfmk/libsa',base/'exported',base,base/'install']
+          cc = target + ['-mkernel','-march=armv8.5a+crypto','-std=gnu11','-O2','-ffreestanding','-nostdlibinc',
+                         '-fptrauth-function-pointer-type-discrimination','-DMACH_KERNEL_PRIVATE','-DAPPLE','-DKERNEL',
+                         '-DKERNEL_PRIVATE','-DXNU_KERNEL_PRIVATE','-DPRIVATE','-DMACH_KERNEL','-DDEVELOPMENT=1',
+                         '-DDEBUG=0','-DARM64_BOARD_CONFIG_BCM2837','-DXNU_PLATFORM_iPhoneOS','-DXNU_TARGET_OS_OSX',
+                         '-include',str(out/'meta_features.h'),*args,*['-I'+str(p) for p in incs]]
+          def trial(name, flags=cc):
+              obj = base/'objects'/(Path(name).stem+'.o')
+              assert not obj.exists()
+              r = sp.run([*flags,'-c',str(base/name),'-o',str(obj)],capture_output=True,text=True)
+              if r.returncode:
+                  errors = [e.replace(str(base)+'/', '') for e in r.stderr.splitlines() if 'error:' in e]
+                  return False,'FAILED '+name+'\n'+'\n'.join(errors[:5] or r.stderr.splitlines()[-10:])
+              data = obj.read_bytes()
+              header = struct.unpack_from('<4I',data)
+              if header != (0xfeedfacf,0x100000c,0xc0000002,1):
+                  return False,'BAD kernel arm64e Mach-O header '+name+' '+str(list(map(hex,header)))
+              return True,'PASS '+name+' subtype=0xc0000002 bytes='+str(len(data))+' sha256='+sha(data)
+          with cf.ThreadPoolExecutor(max_workers=3) as pool:
+              results = list(pool.map(trial,units))
+          for ok,msg in results:
+              print(msg)
+          for kind in ('server','user'):
+              batch = [ok for (ok,_),u in zip(results,units) if u.endswith('_'+kind+'.c')]
+              print('MIG',kind,sum(batch),'of',len(batch))
+          print('BCM2837 MIG verified',sum(int(ok) for ok,_ in results),'of',len(units))
+          # Build the Xcode target source list as a static archive for this kernel, without an SDK overlay.
+          with fetch('apple-oss-distributions/libdispatch','701f4d1a24ae9c6863901bbbb22624b7d1b87321',
+                     'ec62694a01efffb87cce7e66ee448a0f005b1a133eacb4237243bb0d25d4f429') as t:
+              extract(t,base/'dispatch',lambda k:k.endswith(('.h','.inc')) or k in ('src/firehose/firehose_buffer.c',
+                      'libdispatch.xcodeproj/project.pbxproj','xcodeconfig/libfirehose_kernel.xcconfig'))
+          with fetch('apple-oss-distributions/libplatform','b7ed7cf5cf7dd12b98672435db2225a860f199d8',
+                     '3a97539c061b1696c5b27bb887f75364518e1a21f75c2e3d22c95f628e1a4e92') as t:
+              extract(t,base/'platform',lambda k:k.startswith(('include/','private/')))
+          fh = [a for a in cc if a not in ('-DMACH_KERNEL_PRIVATE','-DMACH_KERNEL')]
+          fh += ['-fblocks','-DDISPATCH_USE_DTRACE=0','-DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1',
+                 '-DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0','-I'+str(apple/'libkern/firehose'),
+                 '-I'+str(base/'dispatch'),'-I'+str(base/'platform/include'),'-I'+str(base/'platform/private')]
+          ok_fh,msg = trial('dispatch/src/firehose/firehose_buffer.c',fh)
+          print('Firehose',msg)
+
+          # Confirm upstream source/header membership and compiler settings from the pinned Xcode project.
+          pbx = base/'dispatch/libdispatch.xcodeproj/project.pbxproj'
+          xcf = base/'dispatch/xcodeconfig/libfirehose_kernel.xcconfig'
+          assert sha(pbx.read_bytes()) == '17765de2042eab714e37e8f9177a13bed7c2351774d8a386d527064b1d9402ce'
+          assert sha(xcf.read_bytes()) == '562bf3910f7847a7d22ddc692e5a03bf982ccdbf67e4620e919f990eca7ce970'
+          manifest = pbx.read_text()
+          def section(key):
+              return manifest.split('\n\t\t'+key+' = {',1)[1].split('\n\t\t};',1)[0]
+          native = section('6E040C621C499B1B00411A2E /* libfirehose_kernel */')
+          assert 'isa = PBXNativeTarget;' in native and 'productType = "com.apple.product-type.library.static";' in native
+          assert '6E040C5F1C499B1B00411A2E /* Sources */' in native and '6E040C611C499B1B00411A2E /* Headers */' in native
+          src_phase = section('6E040C5F1C499B1B00411A2E /* Sources */')
+          hdr_phase = section('6E040C611C499B1B00411A2E /* Headers */')
+          assert re.findall(r'/\* (\S+) in Sources \*/',src_phase) == ['firehose_buffer.c']
+          assert re.findall(r'/\* (\S+) in Headers \*/',hdr_phase) == ['firehose_buffer_private.h']
+          assert 'OTHER_CFLAGS = -mkernel -nostdinc' in xcf.read_text()
+          assert 'COPY_HEADERS_UNIFDEF_FLAGS = -DKERNEL=1 -DOS_FIREHOSE_SPI=1 -DOS_VOUCHER_ACTIVITY_SPI_TYPES=1 -UOS_VOUCHER_ACTIVITY_SPI' in xcf.read_text()
+          print('Verified public PBXNativeTarget libfirehose_kernel: firehose_buffer.c + firehose_buffer_private.h')
+
+          # The public libdispatch target has a single private header. Run its recorded copy-phase rule.
+          private = base/'kernel-exports/os'
+          private.mkdir(parents=True)
+          header = base/'dispatch/os/firehose_buffer_private.h'
+          cmd = ['unifdef','-DKERNEL=1','-DOS_FIREHOSE_SPI=1','-DOS_VOUCHER_ACTIVITY_SPI_TYPES=1',
+                 '-UOS_VOUCHER_ACTIVITY_SPI',str(header)]
+          copy = sp.run(cmd,capture_output=True)
+          assert copy.returncode in (0,1) and b'__firehose_buffer_create' in copy.stdout, copy.stderr
+          (private/header.name).write_bytes(copy.stdout)
+          print('Public kernel Firehose header sha256='+sha(copy.stdout))
+
+          # Use Apple's MIG_UUHDRS rules for the BSD-side logging consumer.
+          for name in ('mach_port','mach_vm'):
+              generate('mach/'+name+'.defs',[],['-user','/dev/null','-server','/dev/null','-header','install/mach/'+name+'.h'],base)
+
+          # Derive the PExpert and logging source lists from the same Apple configuration program.
+          projects = {}
+          for module in ('pexpert','libkern','bsd'):
+              objdir = base/'obj'/module/'DEVELOPMENT'
+              objdir.mkdir(parents=True)
+              conf = apple/module/'conf'
+              env = dict(os.environ, OBJROOT=str(base/'obj'),SRCROOT=str(apple),SOURCE=str(conf))
+              run(['tcsh','-f',setup/'doconf','-verbose','-c','-cpu','arm64','-soc','bcm2837','-platform','iPhoneOS',
+                   '-d',objdir,'-s',conf,'-m',apple/'config','DEVELOPMENT'],cwd=objdir,env=env)
+              m = (objdir/'Makefile').read_text()
+              defs = shlex.split(next(s.split('=',1)[1] for s in m.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+              assert all(re.fullmatch(r'-D[A-Za-z_][A-Za-z0-9_]*(?:=.*)?',s) for s in defs)
+              assert '-DCONFIG_KERNEL_INTEGRITY' in defs
+              units_mod = sorted(set(re.findall(r'\$\(SOURCE_DIR\)/'+module+r'/([a-zA-Z0-9_/.-]+\.c)\b',m)))
+              assert all('..' not in Path(n).parts and not Path(n).is_absolute() for n in units_mod)
+              projects[module] = (objdir,defs,units_mod)
+              print('SOURCE GROUP',module,len(units_mod),len(defs),sha((objdir/'meta_features.h').read_bytes()))
+              print('C inputs', [s for s in units_mod if module=='pexpert' or s.startswith(('os/log','kern/subr_log'))])
+
+          assert {m:(len(j[1]),len(j[2])) for m,j in projects.items()} == {'pexpert':(174,13),'libkern':(169,49),'bsd':(136,484)}
+          pexp_make = (projects['pexpert'][0]/'Makefile').read_text()
+          pe_order = pexp_make.split('\nOBJS=',1)[1].split('\n\n',1)[0].replace('\\\n',' ').split()
+          assert len(pe_order)==13 and set(pe_order)=={Path(p).stem+'.o' for p in projects['pexpert'][-1]}
+
+          new_includes = ['-I'+str(base/'kernel-exports'),'-I'+str(apple/'libkern/firehose'),'-I'+str(base/'dispatch'),'-I'+str(base/'platform/include'),'-I'+str(base/'platform/private')]
+          modules = {'pexpert':['-DPEXPERT_KERNEL_PRIVATE'],'libkern':['-DLIBKERN_KERNEL_PRIVATE','-DOSALLOCDEBUG=1'],
+                     'bsd':['-DDRIVER_PRIVATE','-D_KERNEL_BUILD','-DKERNEL_BUILD','-DMACH_KERNEL','-DBSD_BUILD','-DBSD_KERNEL_PRIVATE']}
+          def modflags(module):
+              objdir,defs,_ = projects[module]
+              omit = {'-DMACH_KERNEL','-DMACH_KERNEL_PRIVATE',*args,'-I'+str(out),str(out/'meta_features.h'),'-include'}
+              return [a for a in cc if a not in omit] + [
+                  '-fblocks','-D__MACHO__=1','-Dvolatile=__volatile','-DXNU_KERN_EVENT_DATA_IS_VLA',
+                  '-DCURRENT_MACHINE_CONFIG_LC=bcm2837','-include',str(objdir/'meta_features.h'),'-I'+str(objdir),'-I'+str(out),
+                  *defs,*modules[module],*new_includes]
+          jobs = []
+          for module in modules:
+              for name in projects[module][-1]:
+                  if module=='pexpert' or name in {'os/log.c','os/log_mem.c','os/log_queue.c','os/log_encode.c','kern/subr_log.c'}:
+                      jobs.append(('xnu/'+module+'/'+name,modflags(module)))
+
+          assert len(jobs)==18 and len(set(Path(n).stem for n,_ in jobs))==18
+          with cf.ThreadPoolExecutor(max_workers=3) as pool:
+              support = list(pool.map(lambda job:trial(*job),jobs))
+          for ok,msg in support:
+              print(msg)
+          for module in modules:
+              batch = [ok for (ok,_),(p,_) in zip(support,jobs) if p.startswith('xnu/'+module+'/')]
+              print('BCM2837',module,'verified',sum(batch),'of',len(batch))
+
+          assert ok_fh
+          dest = base/'out/usr/local/lib/kernel-arm64e'
+          dest.mkdir(parents=True)
+          archive = dest/'libfirehose_kernel.a'
+          fh_obj = base/'objects/firehose_buffer.o'
+          def tool(*args):
+              return run(['xcrun',*args],stdout=sp.PIPE).stdout
+          def names(obj,defined=True):
+              raw = tool('nm','-g','-j','-U' if defined else '-u',obj).decode()
+              return {s.strip() for s in raw.splitlines() if s.strip().startswith('_') and not s.strip().endswith(':')}
+          tool('ar','rcs',archive,fh_obj)
+          members = tool('ar','t',archive).decode().splitlines()
+          assert members == ['__.SYMDEF SORTED','firehose_buffer.o'], members
+          print('Apple ar verified sorted index + one target member:',members)
+          unpacked = tool('ar','p',archive,fh_obj.name)
+          assert unpacked == fh_obj.read_bytes(), (len(unpacked), sha(unpacked))
+          exports = names(archive)
+          required = {'___firehose_buffer_create','___firehose_buffer_tracepoint_reserve','___firehose_buffer_tracepoint_flush',
+                      '___firehose_merge_updates','___firehose_kernel_configuration_valid'}
+          assert required <= exports,sorted(exports)
+          print('ARCHIVE',archive.name,'bytes',archive.stat().st_size,'sha256',sha(archive.read_bytes()),'checked exports',sorted(required))
+          print('FIREHOSE EXTERNALS', sorted(names(fh_obj,False)))
+
+          ld_mk = (apple/'makedefs/MakeInc.def').read_text()
+          assert '-lfirehose_kernel' in ld_mk and 'lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a' in ld_mk
+          for sdk in (os.environ['HOST_SDK'],os.environ['TARGET_SDK']):
+              support_lib = Path(sdk)/'System/Library/KernelSupport/libBCM2837.os.DEVELOPMENT.a'
+              print('BOARD LIBRARY',Path(sdk).name,support_lib.name,'present' if support_lib.is_file() else 'absent from public SDK')
+          resource = Path(run([*target,'-print-resource-dir'],capture_output=True,text=True).stdout.strip())
+          rt = sorted(p for p in (resource/'lib/darwin').glob('libclang_rt.cc_kext*.a') if p.is_file())
+          for lib in rt:
+              print('TOOLCHAIN RUNTIME',lib.name,tool('lipo','-archs',lib).decode().strip())
+          if not rt:
+              print('No cc_kext archive found in the selected Apple Clang resource directory')
+          if not all(ok for ok,_ in results+support):
+              raise SystemExit('At least one required object did not pass; not attempting aggregate link')
+          consumers = [base/'objects'/n for n in ('log.o','subr_log.o')]
+          needs = set().union(*(names(p,False) for p in consumers))
+          provides = set().union(*(names(p) for p in consumers))
+          assert required <= needs,sorted(required-needs)
+          callbacks = {n for n in names(fh_obj,False) if n.startswith('___firehose_')}
+          assert callbacks and callbacks <= provides,sorted(callbacks-provides)
+          print('FIREHOSE REAL CONSUMERS: satisfied',len(needs & required),'calls and',len(callbacks),'reverse imports',sorted(callbacks))
+          # Perform a relocatable partial link. Retain all external dependencies on the rest of XNU.
+          pe_list = projects['pexpert'][0]/'pexpert.filelist'
+          pe_list.write_text(''.join(str(base/'objects'/n)+'\n' for n in pe_order))
+          inputs = [base/'objects'/(Path(n).stem+'.o') for n in units]
+          inputs += [base/'objects'/(Path(n).stem+'.o') for n,_ in jobs if not n.startswith('xnu/pexpert/')]
+          assert len(inputs)==38 and all(p.is_file() for p in inputs)
+          partial = base/'out/BCM2837-mig-logging-pexpert.partial.o'
+          run(['xcrun','ld','-r','-arch','arm64e','-platform_version','ios','26.0','26.5',
+               '-filelist',pe_list,*inputs,'-L'+str(dest),'-lfirehose_kernel','-o',partial])
+          data = partial.read_bytes()
+          assert struct.unpack_from('<4I',data)==(0xfeedfacf,0x100000c,0xc0000002,1)
+          unresolved = names(partial,False)
+          left = {n for n in unresolved if n.startswith('___firehose_')}
+          assert not left and required <= names(partial),sorted(left)
+          print('PARTIAL LINK:',len(inputs)+len(pe_order),'kernel objects + libfirehose_kernel.a; bytes',len(data),'sha256',sha(data))
+          print('Unresolved Firehose imports:',len(left),'remaining global imports:',len(unresolved))
+          print('Verified relocatable partial link only. No KDK board library, complete kernel or guest boot claimed.')
+
+          # Generate every user-side declaration installed by Apple's osfmk/mach/Makefile, including headers consumed by IOKit.
+          for var, server in [('MIG_UUHDRS',False),('MIG_USHDRS',True)]:
+              part = mk.split(var+' =',1)[1].split('\n\n',1)[0]
+              decls = re.findall(r'([a-zA-Z0-9_]+)\.h\b',part)
+              assert len(decls)==len(set(decls))
+              for decl in decls:
+                  name = decl[:-7] if server else decl
+                  f = 'install/mach/'+decl+'.h'
+                  if not server and name in ('task','mach_vm','mach_port'):
+                      assert (base/f).is_file()
+                      continue
+                  assert not (base/f).exists()
+                  opts = ['-user','/dev/null','-server','/dev/null','-header','/dev/null' if server else f]
+                  if server:
+                      opts += ['-sheader',f]
+                  generate('mach/'+name+'.defs',[],opts,base)
+              print('Verified',var,len(decls),'installed headers')
+
+          # Derive the PExpert and logging source lists from the same Apple configuration program.
+          import json
+
+          for module in ('iokit',):
+              objdir = base/'obj'/module/'DEVELOPMENT'
+              objdir.mkdir(parents=True)
+              conf = apple/module/'conf'
+              env = dict(os.environ, OBJROOT=str(base/'obj'),SRCROOT=str(apple),SOURCE=str(conf))
+              run(['tcsh','-f',setup/'doconf','-verbose','-c','-cpu','arm64','-soc','bcm2837','-platform','iPhoneOS',
+                   '-d',objdir,'-s',conf,'-m',apple/'config','DEVELOPMENT'],cwd=objdir,env=env)
+              m = (objdir/'Makefile').read_text()
+              defs = shlex.split(next(s.split('=',1)[1] for s in m.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+              assert all(re.fullmatch(r'-D[A-Za-z_][A-Za-z0-9_]*(?:=.*)?',s) for s in defs)
+              assert '-DCONFIG_KERNEL_INTEGRITY' in defs
+              units_mod = sorted(set(re.findall(r'\$\(SOURCE_DIR\)/'+module+r'/([a-zA-Z0-9_+./-]+\.cpp)\b',m)))
+              assert all('..' not in Path(n).parts and not Path(n).is_absolute() for n in units_mod)
+              projects[module] = (objdir,defs,units_mod)
+              print('SOURCE GROUP',module,len(units_mod),len(defs),sha((objdir/'meta_features.h').read_bytes()))
+              print('C inputs', [s for s in units_mod if s.endswith('IOPlatformExpert.cpp')])
+
+          modules['iokit']=['-DDRIVER_PRIVATE','-DIOKIT_KERNEL_PRIVATE','-DDRIVERKIT_PRIVATE=1','-DIOMATCHDEBUG=1',
+                            '-DIOALLOCDEBUG=1','-DPRIVATE_WIFI_ONLY=1','-DIOASSERT=1']
+          cpp = [a for a in modflags('iokit') if a not in ('-std=gnu11','-I'+str(base))]+[
+                    '-std=gnu++2b','-fsized-deallocation','-fapple-kext','-fno-common','-fno-builtin','-ftrivial-auto-var-init=zero',
+                    '-fno-c++-static-destructors','-I'+str(base/'iig')]
+          assert 'Kernel/IOPlatformExpert.cpp' in projects['iokit'][-1]
+          native_jobs = ['xnu/iokit/Kernel/IOPlatformExpert.cpp','drivers/ArmCpu/ArmCpu.cpp','drivers/ArmDTPlatform/ArmDTPlatform.cpp']
+
+          assert len(projects['iokit'][1])==170 and len(projects['iokit'][2])==82
+          assert all(p in projects['iokit'][2] for p in ('Kernel/IOCPU.cpp','Kernel/IODeviceTreeSupport.cpp'))
+          assert '-DCONFIG_KERNEL_INTEGRITY' in cpp and '-DIOKIT_KERNEL_PRIVATE' in cpp
+          # Use the real IOPlatformExpert compilation command as the basis of the platform builds.
+          receipt = base/'objects/IOPlatformExpert.cpo.json'
+          ok_iokit,msg = trial(native_jobs[0],cpp+['-MJ',str(receipt)])
+          print(msg)
+          assert ok_iokit and receipt.is_file()
+          record = json.JSONDecoder().raw_decode(receipt.read_text())[0]
+          assert Path(record['file']).name == 'IOPlatformExpert.cpp'
+          ar = record['arguments']
+          recorded_defs = {v[2:] for v in ar if v.startswith('-D') and len(v)>2} | {ar[i+1] for i,v in enumerate(ar[:-1]) if v=='-D'}
+          assert {'IOKIT_KERNEL_PRIVATE','ARM64_BOARD_CONFIG_BCM2837','CONFIG_KERNEL_INTEGRITY'} <= recorded_defs
+          print('IOPlatformExpert command recorded, matching target flags for platform builds')
+          pe_core = ('IOPlatformExpert','IOCPU','IODeviceTreeSupport')
+          for name in pe_core[1:]:
+              ok_driver,msg = trial('xnu/iokit/Kernel/'+name+'.cpp',cpp)
+              print(msg)
+              assert ok_driver
+          io_inputs = [base/'objects'/(n+'.o') for n in pe_core]
+          consumer_exports = set().union(*(names(p) for p in io_inputs))
+          forced = []
+          driver_classes = set()
+          driver_jobs = native_jobs[1:]
+          driver_flags = [*cpp,'-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-c99-designator',
+                          '-Wno-reorder-init-list','-Wno-deprecated-enum-enum-conversion','-Wno-unnecessary-virtual-specifier',
+                          '-Wno-missing-designated-field-initializers']
+          for src in driver_jobs:
+              ok_driver,msg = trial(src,driver_flags)
+              print(msg)
+              if not ok_driver:
+                  continue
+              name = Path(src).stem
+              obj = base/'objects'/(name+'.o')
+              boardlib = dest/('lib'+name+'.a')
+              tool('ar','rcs',boardlib,obj)
+              assert tool('ar','t',boardlib).decode().splitlines()==['__.SYMDEF SORTED',obj.name]
+              assert tool('ar','p',boardlib,obj.name)==obj.read_bytes()
+              driver_symbols = {s for s in names(boardlib) if name in s}
+              assert len(driver_symbols)>=5,sorted(driver_symbols)
+              hits = names(obj,False) & consumer_exports
+              assert hits, name
+              print('BOARD ARCHIVE',boardlib.name,'bytes',boardlib.stat().st_size,'sha256',sha(boardlib.read_bytes()),
+                    'class exports',len(driver_symbols),'imports supplied by IOKit group',len(hits))
+              driver_classes |= driver_symbols
+              forced += ['-force_load',boardlib]
+          assert len(forced) == 4
+
+          board_partial = base/'out/BCM2837-iokit-board.partial.o'
+          run(['xcrun','ld','-r','-arch','arm64e','-platform_version','ios','26.0','26.5',
+               '-filelist',pe_list,*inputs,*io_inputs,'-L'+str(dest),'-lfirehose_kernel',*forced,'-o',board_partial])
+          data = board_partial.read_bytes()
+          assert struct.unpack_from('<4I',data)==(0xfeedfacf,0x100000c,0xc0000002,1)
+          joined = names(board_partial)
+          remaining = names(board_partial,False)
+          assert driver_classes <= joined,sorted(driver_classes-joined)
+          assert not {s for s in remaining if s.startswith('___firehose_')}
+          print('BOARD PARTIAL LINK:',len(inputs)+len(pe_order)+len(io_inputs),'kernel objects + libfirehose_kernel.a + libArmCpu.a + libArmDTPlatform.a; bytes',len(data),'sha256',sha(data))
+          print('Verified board class exports',len(driver_classes),'unresolved external symbols',len(remaining))
+          print('No complete kernel, KDK binary support library or guest boot claimed.')
+
+          # Prepare the official Apple AvailabilityVersions tool without modifying Xcode.
+          av = base/'availability-input'
+          sdk_add = base/'availability-library'
+          avfile = sdk_add/'usr/local/libexec/availability.pl'
+          avfile.parent.mkdir(parents=True)
+          with fetch('apple-oss-distributions/AvailabilityVersions','149b1777f3e8c2133042d8e188f72e3adf6a7110',
+                     'e903feb1c82e5ba24db19d43ecd75591d73eaa22855148b18a239749dceef156') as t:
+              extract(t,av,lambda k:k in ('availability','availability.dsl','CMakeLists.txt'))
+          cm = (av/'CMakeLists.txt').read_text()
+          assert '--av_version \x24{AV_VERSION} --preprocess \x24{SRCROOT}/availability \x24{OBJROOT}/availability' in cm
+          assert 'RENAME availability.pl' in cm
+          run([av/'availability','--av_version','AvailabilityVersions-157.2','--preprocess',av/'availability',avfile],cwd=av)
+          avfile.chmod(0o755)
+          for plat in ('ios','macosx'):
+              versions = run([avfile,'--'+plat],capture_output=True,text=True).stdout.split()
+              assert versions,plat
+              print('AVAILABILITY',plat,len(versions),versions[-1],sha(avfile.read_bytes()))
+          alias = apple/'bsd/sys/make_symbol_aliasing.sh'
+          assert sha(alias.read_bytes()) == '2c86352519ca29e3f6ea869309dfe49cb0d7e106601df78a6bc2959678dac8c9'
+          # This adapter changes only the location of the installed tool, not the headers or their generator.
+          adapter = base/'apple-symbol-aliasing.sh'
+          adapter.write_text('#!/bin/bash\nset -eu\ntest "$#" -eq 2\nexec '+shlex.quote(str(alias))+' '+shlex.quote(str(sdk_add))+' "$2"\n')
+          adapter.chmod(0o755)
+          probe_av = av/'_symbol_aliasing.h'
+          run([adapter,'ignored',probe_av])
+          assert probe_av.stat().st_size > 1024 and '#define' in probe_av.read_text()
+          print('SYMBOL ALIASING verified',probe_av.stat().st_size,sha(probe_av.read_bytes()))
+
+          # Use the Apple make system from this point onward; don't pre-populate its object directory.
+          import collections
+          full = base/'full'
+          objroot = full/'obj'
+          for sub in ('obj','sym','dst'):
+              (full/sub).mkdir(parents=True)
+          mdef = (apple/'makedefs/MakeInc.def').read_bytes()
+          assert sha(mdef)=='36f6f4ed246da4d26bb4ffb6935de6160a276561c87a7cb8e19aaacc494eb29f'
+          assert sha((apple/'makedefs/MakeInc.kernel').read_bytes())=='ec17f3f22d8c5393a5f8a9b410606175644f4addfb6bb51268c210206cc71a83'
+          assert sha((apple/'Makefile').read_bytes())=='2f7ead3434aca1a2786e78ac226d8efbf93ae38d4a388e14406b20485bdf7207'
+          # Only append BCM2837 to Apple's supported machine list and select the public board define.
+          # Use the first two board-selection hunks; do not remove the Apple KDK or integrity checks.
+          reg = re.search(rb'^SUPPORTED_ARM64_MACHINE_CONFIGS = (T6000 [A-Z0-9 ]+VMAPPLE)$',mdef,re.M).group(1).decode()
+          p1 = next(p for n,p in patches.items() if n.endswith('/0001-their-21-patches.patch'))
+          assert ('+SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 '+reg+'\n').encode() in p1
+          assert b'+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837\n' in p1
+          assert b'-Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a' in mdef
+          assert b'LD_KERNEL_LIBS\t   = -lcc_kext' in mdef
+          assert b'LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel' in mdef
+
+          # Official target-only export hunk from the upstream patch. The second patch would duplicate this kernel entry.
+          board_mk = apple/'pexpert/pexpert/arm64/Makefile'
+          assert sha(board_mk.read_bytes())=='17da6921d25ccae15182f735cbd1143b24d957b335497e917ca8b78a76743685'
+          run(['git','apply','--include=pexpert/pexpert/arm64/Makefile','-'],input=p1,cwd=apple)
+          assert sha(board_mk.read_bytes())=='7c51f2c34fd0711b58184ad0fdbc5064d38d169b32ce1261c39e98965b3f9919'
+          assert sha((apple/'osfmk/conf/files.arm64').read_bytes())=='50baa4125c35578069773388c95aafbce60479a2c1ebf44b82c64db034fa51ad'
+          print('BCM2837 kernel header export registered once; stock Apple arm64 source selection unchanged.')
+          # Keep -Werror. Don't pass absent include directories to Clang; log every missing public SDK directory.
+          sdk = Path(os.environ['TARGET_SDK'])
+          kp = sdk/'System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders'
+          def verified_paths(candidates):
+              flags = []
+              for p in candidates:
+                  if p.is_dir():
+                      flags.append('-I'+str(p))
+                  else:
+                      print('MISSING SDK INCLUDE DIRECTORY',p.relative_to(sdk))
+              return ' '.join(flags)
+          public_includes = verified_paths([base/'kernel-exports',sdk/'usr/local/include/kernel',sdk/'usr/local/include/iBoot',kp/'AppleFeatures'])
+          platform_includes = verified_paths([kp/'platform'])
+
+          # Validate how Apple's config generator actually interprets the board manifest.
+          import shutil
+          manifest = apple/'osfmk/conf/files.arm64'
+          original = manifest.read_text()
+          section = p1.decode().split('diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64',1)[1].split('\ndiff --git ',1)[0]
+          wanted = ['amcc_rorgn_'+name+'.c' for name in ['ppl','ppl_amcc','common','pv_ctrr']]
+          assert all(not (apple/'osfmk/arm64'/n).exists() for n in wanted)
+          assert re.search(r'^options\s+CONFIG_APPLE_AMCC\s+# <apple_amcc>',(apple/'config/MASTER').read_text(),re.M)
+          assert '-DCONFIG_APPLE_AMCC' not in args and '-DAPPLE_AMCC' not in args
+          assert {'-DNOS_ARM_ASM','-DCONFIG_PMAP_PPL','-DCONFIG_KERNEL_INTEGRITY'} <= set(args)
+          dvm = original
+          for name in wanted:
+              line = next(s for s in original.splitlines() if s.startswith('osfmk/arm64/'+name+' optional '))
+              assert '\n-'+line+'\n' in section and '\n+'+line+' apple_amcc\n' in section
+              dvm = dvm.replace(line+'\n',line+' apple_amcc\n')
+          norm = dvm.replace(' apple_amcc\n',' config_apple_amcc\n')
+          assert sum(x!=y for x,y in zip(original.splitlines(),norm.splitlines())) == 4
+          cfg0 = (out/'config.DEVELOPMENT_ARM64').read_text()
+          def selection(tag,src,positive):
+              conf = full/('manifest-'+tag)
+              shutil.copytree(apple/'osfmk/conf',conf)
+              (conf/'files.arm64').write_text(src)
+              obj = full/('selection-'+tag)
+              obj.mkdir()
+              ctl = cfg0.replace('objectdir\t"'+str(out)+'"','objectdir\t"'+str(obj)+'"')
+              assert ctl!=cfg0
+              if positive:
+                  ctl = 'options CONFIG_APPLE_AMCC\n'+ctl
+              (obj/'test.config').write_text(ctl)
+              run([gen/'config','-c',conf,'test.config'],cwd=obj)
+              generated = (obj/'Makefile').read_text()
+              actual = shlex.split(next(s.split('=',1)[1] for s in generated.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+              assert set(actual)==(set(args)|({'-DCONFIG_APPLE_AMCC'} if positive else set()))
+              units0 = set(re.findall(r'\$\(SOURCE_DIR\)/(osfmk/[^ \n\t\\]+)',generated))
+              selected = sum('osfmk/arm64/'+n in units0 for n in wanted)
+              print('PLATFORM MANIFEST',tag,'CONFIG_APPLE_AMCC',int(positive),'concrete C and assembly sources',len([n for n in units0 if n.endswith(('.c','.s','.S')) and '$' not in n]),'AMCC sources',selected)
+              return units0,selected
+          stock0,count0 = selection('apple',original,False)
+          dvm0,count1 = selection('dvm',dvm,False)
+          dvm1,count2 = selection('dvm-control',dvm,True)
+          norm0,count3 = selection('board',norm,False)
+          norm1,count4 = selection('board-control',norm,True)
+          assert count0==4 and count1==count3==0 and count4==4
+          assert stock0==norm1 and norm0==dvm0 and stock0-norm0=={'osfmk/arm64/'+n for n in wanted}
+          print('Inputs absent in Apple release:',wanted)
+          print('The upstream condition and the normalized condition produce identical BCM2837 files; preserve every enabled option.')
+
+          # The human-facing master selector apple_amcc emits CONFIG_APPLE_AMCC; the file matcher
+          # compares option names case-insensitively, but does not remove "CONFIG_". Keep positive selection working.
+          assert sha(norm.encode())=='0cc8db2eb63e9c817d0a3a106065c69664cd2c8f1c14ccc6d32ac7492eb57142'
+          manifest.write_text(norm)
+          print('AMCC selector in the working tree: config_apple_amcc; no other source-list changes')
+
+          # Use only the two Apple-family tunable selector hunks. Do not import any other start.s changes.
+          startup=apple/'osfmk/arm64/start.s'
+          assert sha(startup.read_bytes())=='a5c1a95b087f62f9e548bed7a0274cf420af1d69bfd656c1481d629093e2b07a'
+          assert not (apple/'osfmk/arm64/tunables/tunables.s').exists()
+          board_cpp = [a for a in cc if not a.startswith('-std=')]
+          for board_name,is_apple in [('BCM2837',False),('T6000',True)]:
+              checks=[a.replace('BOARD_CONFIG_BCM2837','BOARD_CONFIG_'+board_name) for a in board_cpp]
+              macros=run([*checks,'-x','assembler-with-cpp','-E','-dM','-'],input=b'#include <pexpert/arm64/board_config.h>\n',capture_output=True).stdout
+              assert (b'#define APPLE_ARM64_ARCH_FAMILY 1\n' in macros)==is_apple
+              assert ('#define ARM64_BOARD_CONFIG_'+board_name+' 1\n').encode() in macros
+              print('PLATFORM TUNABLES',board_name,'APPLE_ARM64_ARCH_FAMILY',is_apple)
+          part=p1.decode().split('diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s\n')[1].split('\ndiff --git ')[0]
+          hunks=re.split(r'(?m)(?=^@@ -)',part)
+          assert len(hunks)==5
+          for num,directive in [(1,'#include <arm64/tunables/tunables.s>'),(4,'APPLY_TUNABLES x12, x13, x14')]:
+              h=hunks[num]
+              assert [x for x in h.splitlines() if x.startswith(('+','-')) and x not in ('+',)]==['+#if defined(APPLE_ARM64_ARCH_FAMILY)','+#endif']
+              assert h.index('+#if')<h.index(directive)<h.index('+#endif')
+              lines=h.splitlines()[1:]
+              old='\n'.join(s[1:] for s in lines if not s.startswith('+'))
+              new='\n'.join(s[1:] for s in lines)
+              raw=startup.read_text()
+              assert raw.count(old)==1
+              startup.write_text(raw.replace(old,new))
+          print('PLATFORM TUNABLES selected two verified upstream hunks',sha(startup.read_bytes()))
+
+          # Apply only upstream's explicit dependency of Apple core-type declarations on the Apple register header.
+          cpu_hdr='pexpert/pexpert/arm64/apple_arm64_cpu.h'
+          reg_hdr=apple/'pexpert/pexpert/arm64/apple_arm64_regs.h'
+          assert sha(reg_hdr.read_bytes())=='7a1bd8e62ae790ec5a4e3cc278c5ad6da11c48229a34294dbe10ade3c7564ff1'
+          assert sha((apple/cpu_hdr).read_bytes())=='90432c73957eab9431a633ed7697cc45c9732297d51bf15a14137084503b56e9'
+          run(['git','apply','--include='+cpu_hdr,'-'],input=p1,cwd=apple)
+          assert sha((apple/cpu_hdr).read_bytes())=='a054c9f9439d4d038a1dd5bb8e2bd06f9754cc19a9c61cb474c89983a8b04c27'
+          print('BCM2837 MPIDR header dependency',sha((apple/cpu_hdr).read_bytes()))
+
+          # The mixed ARM64 macOS/Jetsam configuration needs the two public portability fixes.
+          p3=next(p for n,p in patches.items() if n.endswith('/0003-macOS-target-fixes-use-KDK-headers-instead-of-stubs.patch'))
+          assert '-DCONFIG_JETSAM' in args and b'ARM64_LARGE_MEMORY = 0' in mdef
+          files=['osfmk/vm/vm_compressor.c','osfmk/vm/vm_compressor_backing_store.c']
+          run(['git','apply',*['--include='+f for f in files],'-'],input=p3,cwd=apple)
+          def fix(file,old,new,count=1):
+              p=apple/file
+              s=p.read_text()
+              assert s.count(old)==count,(file,old)
+              p.write_text(s.replace(old,new))
+          # Upstream declares the local after two possible forward gotos. Hoist it, preserving the
+          # Apple ARM64 branch and the actual runtime thrashing test on other platforms.
+          prefix='compressor_needs_to_swap()\n{\n\tbool should_swap = false;\n'
+          init='\tbool compressor_is_thrashing = false; /* port: still read after the label below */\n'
+          fix(files[0],init,'')
+          fix(files[0],prefix,prefix+'#if XNU_TARGET_OS_OSX && __arm64__ && CONFIG_JETSAM\n'+init+'#endif\n')
+          a=(apple/files[0]).read_text().split(prefix)[1].split('check_if_low_space:')[0]
+          assert a.index(init)<a.index('goto ') and a.count('goto check_if_low_space;')==2
+          assert 'bool compressor_is_thrashing = vm_compressor_is_thrashing();' in a
+          b=(apple/files[1]).read_text()
+          assert b.count('(4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)')==4
+          # Declare an existing function in its private header. Its implementation does not change.
+          proto='extern void pmap_cpu_data_init_internal(unsigned int);'
+          fix('osfmk/arm/pmap/pmap_data.h',proto,proto+'\nextern void pmap_mark_page_for_cache_flush(pmap_paddr_t pa);')
+          assert '\nvoid\npmap_mark_page_for_cache_flush(pmap_paddr_t pa)' in (apple/'osfmk/arm/pmap/pmap_data.c').read_text()
+          # Compute offsets and test addresses at full width before any wire-format conversion.
+          pe='pexpert/arm/pe_init.c'
+          fix(pe,'(unsigned int)(location - gPanicBase) < gPanicSize','((uintptr_t)location - gPanicBase) < gPanicSize')
+          fix(pe,'(uint32_t)(uintptr_t)(location - gPanicBase)','(uint32_t)((uintptr_t)location - gPanicBase)')
+          fix('osfmk/kern/ext_paniclog.c','(uint32_t)(debug_buf_ptr - gPanicBase)','((uintptr_t)debug_buf_ptr - gPanicBase)')
+          fix('osfmk/kperf/callstack.c','(uint32_t)fp','(uintptr_t)fp',5)
+          print('XNU VM and prototype input',*[sha((apple/f).read_bytes()) for f in files],sha((apple/pe).read_bytes()))
+
+          # These are exact integer cookies carried by void* slots, not memory addresses.
+          for path,ty,value,proof in [
+           ('osfmk/kern/thread_call.c','thread_call_flavor_t',' p1','(timer_call_param_t)flavor'),
+           ('osfmk/tests/test_thread_call.c','test_param','param0','(thread_call_param_t)TEST_ARG1'),
+           ('osfmk/tests/test_thread_call.c','test_param','param1','(thread_call_param_t)TEST_ARG2'),
+           ('bsd/kern/kern_sysctl.c','perfcontrol_callout_stat_t','arg1','(void *)PERFCONTROL_STAT_CYCLES'),
+           ('bsd/kern/kern_sysctl.c','int','arg1','(void *) THRESHOLD'),
+           ('osfmk/kperf/kperfbsd.c','enum kperf_request','arg1','(void *)REQ_TIMER_COUNT'),
+           ('osfmk/kperf/kperfbsd.c','enum kptimer_period_limit','arg1','(void *)REQ_LIM_PERIOD_NS'),
+           ('bsd/netinet6/frag6.c','int','m->m_pkthdr.pkt_hdr','frag6_save_context(struct mbuf *m, uintptr_t val)')]:
+              assert proof in (apple/path).read_text()
+              fix(path,'('+ty+')'+value,'('+ty+')(uintptr_t)'+value.strip())
+          # Spell existing C/C++ arithmetic conversions in the precision already used by each expression.
+          fix('libkern/c++/OSNumber.cpp','fpValue += inValue;','fpValue += (double)inValue;')
+          cq='bsd/net/classq/classq_fq_codel.c'
+          fix(cq,'(inv_sqrt * interval)','(inv_sqrt * (float)interval)')
+          fix(cq,'fast_inv_sqrt(status->count)','fast_inv_sqrt((float)status->count)',3)
+          pr='bsd/netinet/tcp_prague.c'
+          for old in ('cubic_c_factor / tp->t_maxseg','cubic_c_factor * tp->t_maxseg','tp->t_maxseg * alpha_aimd'):
+              fix(pr,old,old.replace('tp->t_maxseg','(float)tp->t_maxseg'))
+          fix(pr,'(elapsed_time - tp->t_ccstate->cubic_K)','((float)elapsed_time - tp->t_ccstate->cubic_K)')
+          print('XNU scalar conversions: 8 integer cookies, 9 arithmetic sites')
+
+          # Repair errors already observed in the real BCM2837 build. Preserve all data paths.
+          arm_model='osfmk/arm/model_dep.c'
+          fix(arm_model,'(ppnum_t)NULL','(ppnum_t)0',3)
+          # gPanicBase is vm_offset_t and gPanicSize is unsigned int. Compute the byte offset
+          # as an integer, *including* the possible one-past end before the existing CRC clamp.
+          fix(arm_model,'(unsigned int)(debug_buf_ptr - gPanicBase)','(unsigned int)((uintptr_t)debug_buf_ptr - gPanicBase)',2)
+          assert 'unsigned int gPanicSize;' in (apple/'pexpert/arm/pe_init.c').read_text()
+          assert '*size = *size > panic_text_len ? panic_text_len : *size;' in (apple/'pexpert/arm/pe_init.c').read_text()
+          # Logs only: convert addresses to XNU hash tokens before formatting their 32-bit tag.
+          for path in ('bsd/net/necp.c','bsd/net/trie_utility.c'):
+              fix(path,'#include <net/trie_utility.h>','#include <net/trie_utility.h>\n#include <mach/vm_param.h>\n#include <vm/vm_kern.h>')
+          fix('bsd/net/necp.c','(unsigned int)packet,','(unsigned int)VM_KERNEL_ADDRHASH(packet),',2)
+          for field in ('memory','nodes','child_maps','bytes'):
+              p='new_trie->'+field
+              fix('bsd/net/trie_utility.c','(unsigned int)'+p+',','(unsigned int)VM_KERNEL_ADDRHASH('+p+'),')
+          # Keep address arithmetic in the user-address domain; guard the whole 32-bit frame
+          # before narrowing a field offset. Reuse the standard unlocked delivery-failure path.
+          us='bsd/dev/arm/unix_signal.c'
+          call='\t\tsendsig_fill_uctx32(&user_frame.uf32.uctx,'
+          fix(us,call,'\t\tif (sp > (user_addr_t)__UINT32_MAX__ - (sizeof(user_frame.uf32) - 1)) {\n\t\t\tgoto bad;\n\t\t}\n'+call)
+          for field in ('mctx','sinfo'):
+              fix(us,'(user32_addr_t)&((struct user_sigframe32*)sp)->'+field,
+                  '(user32_addr_t)(sp + __builtin_offsetof(struct user_sigframe32, '+field+'))')
+          assert '(void *)(lvl), HW_PERFLEVEL_PHYSICALCPU, sysctl_hw_generic' in (apple/'bsd/kern/kern_mib.c').read_text()
+          fix('bsd/kern/kern_mib.c','int perflevel = (int)arg1;','int perflevel = (int)(uintptr_t)arg1;')
+          assert 'static float cubic_beta' in (apple/pr).read_text()
+          fix(pr,'win = (uint32_t)(win * cubic_beta);','win = (uint32_t)((float)win * cubic_beta);')
+          print('XNU diagnostics, scalar, and user-frame conversions checked')
+
+          # Use the same integer-cookie path as the six other SYSTRACE_SYSNUM call sites.
+          st='bsd/dev/dtrace/systrace.c'
+          assert (apple/st).read_text().count('SYSTRACE_SYSNUM((uintptr_t)parg)')==6
+          fix(st,'SYSTRACE_SYSNUM(parg)','SYSTRACE_SYSNUM((uintptr_t)parg)')
+          # The legacy CacheConfigSize ABI takes a 32-bit output address, not an integer cookie!
+          # Reject a non-representable address before the callback. Never truncate a pointer.
+          cc='osfmk/arm/caches.c'
+          abi='typedef void (*cache_dispatch_t)(cpu_id_t cpu_id, unsigned int select, unsigned int param0, unsigned int param1);'
+          assert abi in (apple/'osfmk/arm/machine_routines.h').read_text()
+          registrars=(apple.parent/'drivers/ArmCpu/ArmCpu.cpp').read_text()
+          assert registrars.count('ml_processor_info_t info = {};')==2 and 'platform_cache_dispatch' not in registrars
+          fix(cc,'#include <arm/caches_internal.h>','#include <arm/caches_internal.h>\n#include <kern/panic_call.h>\n#include <os/overflow.h>')
+          save='\t\t\tcpu_data_ptr->cpu_cache_dispatch(cpu_data_ptr->cpu_id, CacheConfig, CacheConfigSize, (unsigned int)&cache_size);'
+          checked='\t\t\tunsigned int cache_size_out;\n\t\t\tif (os_convert_overflow((uintptr_t)&cache_size, &cache_size_out)) {\n\t\t\t\tpanic("platform_cache_init: legacy cache output address exceeds callback ABI");\n\t\t\t}\n'
+          fix(cc,save,checked+save.replace('(unsigned int)&cache_size','cache_size_out'))
+          print('XNU checked legacy cache output address; registered dispatchers in these two ArmCpu paths: none; trace cookie uses the existing six-site convention')
+
+          # DVM's documented Xcode naming/style options only. All other warnings stay fatal.
+          style='reserved-identifier pre-c11-compat missing-designated-field-initializers suggest-override unnecessary-virtual-specifier suggest-destructor-override ms-bitfield-padding'.split()
+          assert all('-Wno-'+k in board_recipe for k in style)
+          diag=['-Wno-reserved-identifier']+['-Wno-error='+k for k in style[1:]]
+          diag+=['-Wno-error=unused-but-set-variable','-Wno-error=gnu-folding-constant']
+          run([*target,'-Werror',*diag,'-fsyntax-only','-x','c','/dev/null'])
+          print('XNU DIAGNOSTICS',diag,'Werror remains enabled')
+          pin = ['CoreEntitlements/CoreEntitlements.h','CoreEntitlements/CoreEntitlementsPriv.h',
+                 'CoreEntitlements/V2/API.h','CoreEntitlements/V2/Kernel.h','CodeSignature/Entitlements.h',
+                 'TrustCache/API.h','TrustedExecutionMonitor/API.h','img4/firmware.h','img4/nonce.h',
+                 'libBCM2837.os.DEVELOPMENT.a']
+          roots = {'XNU':apple/'EXTERNAL_HEADERS','iPhoneOS':Path(os.environ['TARGET_SDK']),'MacOSX':Path(os.environ['HOST_SDK'])}
+          hits = collections.defaultdict(list)
+          for origin,d in roots.items():
+              for current,folders,fs in os.walk(d):
+                  for f in fs:
+                      path = Path(current)/f
+                      for h in pin:
+                          if str(path).endswith('/'+h):
+                              hits[h].append(origin+':'+str(path.relative_to(d)))
+          for h in pin:
+              print('SDK INVENTORY',h,sorted(hits[h]) or ['not in the inspected public sources/SDK trees'])
+          expanded = Path(os.environ['PIANO_KDK_EXPANDED'])
+          headers = {
+              'TrustCache/API.h': '34d0f866ff814d868f3c78c4618135423ab47d90da60277ff2807319a9a32ea5',
+              'CoreEntitlements/V2/API.h': '59944799a945890bb2da3cc8aaf22357e14de3ea86e4d1ec48f96a7e8a5e94bb',
+              'CoreEntitlements/V2/Kernel.h': 'e786a99b0221e67e501ad0229596b80ff6bb6fc95a7c9c23f092750bbcd28658',
+              'CodeSignature/Entitlements.h': '550aa5b2def745e6b376108e1646945efb1968a92d87d6e8ea5c1de5173e48e3',
+              'TrustedExecutionMonitor/API.h': '23090b70ad907cc9121a1894a39edf752d4982d8dff86881124103e27cc0443b',
+          }
+          stage = base/'kdk-headers'
+          byname = collections.defaultdict(list)
+          for d, dirs, files in os.walk(expanded):
+              for n in set(files) & {'API.h','Kernel.h','Entitlements.h'}:
+                  byname[n].append(Path(d)/n)
+          kernel_roots = set()
+          for name, digest in headers.items():
+              pp = Path(name)
+              matches = [p for p in byname[pp.name] if p.parts[-len(pp.parts):] == pp.parts
+                         and p.is_file() and p.resolve().is_relative_to(expanded.resolve()) and sha(p.read_bytes()) == digest]
+              if not matches:
+                  raise SystemExit('KDK required header not verified: '+name)
+              target_header = stage/pp
+              target_header.parent.mkdir(parents=True,exist_ok=True)
+              target_header.write_bytes(matches[0].read_bytes())
+              if name == 'CoreEntitlements/V2/Kernel.h':
+                  for match in matches:
+                      for root in match.parents:
+                          if root.name == 'KernelSupport' and root.parent.name == 'Library' and root.parent.parent.name == 'System':
+                              kernel_roots.add(root.parent.parent.parent)
+          if len(kernel_roots) != 1:
+              raise SystemExit('Expected exactly one KDK KernelSupport root in unpacked package')
+          kdkroot = kernel_roots.pop()
+          public_includes += ' -I'+str(stage)
+          board_name = 'libBCM2837.os.DEVELOPMENT.a'
+          print('KDK_25F84_HEADERS_VERIFIED',len(headers))
+          print('KDK_BCM2837_BOARD_ARCHIVE_PRESENT',(kdkroot/'System/Library/KernelSupport'/board_name).is_file())
+          # Keep the original Apple kernel search paths and Firehose dependency. Add the three verified external archives.
+          archives = '-L'+str(dest)+' $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel '+ ' '.join(
+              '-Wl,-force_load,'+str(dest/f) for f in ['libArmDTPlatform.a','libArmCpu.a'])
+          params = [
+              'SDKROOT=iphoneos','KDKROOT='+str(kdkroot),'ARCH_CONFIGS=ARM64','MACHINE_CONFIGS=BCM2837','KERNEL_CONFIGS=DEVELOPMENT',
+              'SUPPORTED_ARM64_MACHINE_CONFIGS=BCM2837 '+reg,'MACHINE_FLAGS_ARM64_BCM2837=-DARM64_BOARD_CONFIG_BCM2837',
+              'ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e','RC_DARWIN_KERNEL_VERSION=25.5.0','RC_ProjectSourceVersion=12377.121.6',
+              'DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX',
+              'DEPLOYMENT_LINKER_FLAGS=-Wl,-ios_version_min,26.0',
+              'CFLAGS_EXTRA=-DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -ferror-limit=25 '+' '.join(diag),
+              'INCFLAGS_SDK='+public_includes, 'INCFLAGS_PLATFORM='+platform_includes,
+              'LD_KERNEL_ARCHIVES='+archives,'MAKE_SYMBOL_ALIASING='+str(adapter),
+              'BUILD_LTO=0','MIGCOM='+str(mig),'MAKEJOBS=-j4','OBJROOT='+str(objroot),'SYMROOT='+str(full/'sym'),'DSTROOT='+str(full/'dst')]
+          print('XNU MAKE FLAGS',shlex.join(params))
+          def buildphase(phase):
+              log = full/(phase+'.log')
+              print('XNU MAKE START',phase,flush=True)
+              with log.open('wb') as f:
+                  p=sp.Popen(['/usr/bin/make','-C',str(apple),'-k',phase,*params],stdout=f,stderr=sp.STDOUT)
+                  known = set()
+                  while p.poll() is None:
+                      try:
+                          p.wait(timeout=75)
+                      except sp.TimeoutExpired:
+                          progress = log.read_text(errors='replace')
+                          counts = collections.Counter()
+                          root = objroot/'DEVELOPMENT_ARM64_BCM2837'
+                          for fmt in ('*.o','*.cpo'):
+                              for obj in root.rglob(fmt):
+                                  if obj.is_file() and obj.stat().st_size >= 32:
+                                      counts[obj.relative_to(root).parts[0]]+=1
+                          print('MAKE PROGRESS (file counts only)',phase,len(progress.splitlines()),dict(counts),flush=True)
+              text = log.read_text(errors='replace')
+              out = text.splitlines()
+              print('XNU MAKE DONE',phase,'exit',p.returncode,'log lines',len(out),'sha256',sha(log.read_bytes()))
+              sig = re.compile(r'(?i)(?:\berror:|missing |not found|not installed|no rule to make|No such file|error [1-9]|cannot |unable to|failed to |command not found|unknown argument|undefined symbols|permission denied|no such module|not executable|[.][a-z]+:\d+: \*\*\*)')
+              seen = collections.Counter()
+              lines = []
+              for s in out:
+                  if sig.search(s) and '*** [' not in s and 'not remade' not in s:
+                      part = s.split('error:',1)[-1].strip()
+                      if part not in seen:
+                          lines.append(s)
+                      seen[part] += 1
+              print('XNU MAKE DIAGNOSTICS',phase,len(seen),'distinct;',sum(seen.values()),'total')
+              print('MAKE DIAGNOSTIC CATEGORIES',phase,collections.Counter(re.findall(r'\[-W[^\]]*?(-W[a-z][a-z0-9-]+)\]',text)).most_common(24))
+              warnings=collections.Counter(re.findall(r'warning: [^\n]*\[(-W[a-z0-9-]+)\]',text))
+              print('MAKE RETAINED WARNINGS',phase,warnings.most_common(18))
+              for name in (*headers,board_name):
+                  if any(name in row and any(word in row.lower() for word in ('error','not found','unable to locate','no such file')) for row in out):
+                      print('BUILD DIAGNOSTIC',phase,name)
+              # Audit distinct failed Make targets independently of header diagnostic counts.
+              if phase=='build':
+                  failed = sorted(set(re.findall(r'\*\*\* \[(?:[^/\]\n]*/)*([A-Za-z0-9_+.-]+[.](?:o|cpo))\] Error [1-9]',text)))
+                  print('MAKE FAILED TARGETS',len(failed),failed[:120])
+              return p.returncode
+
+          status = {phase:buildphase(phase) for phase in ('setup','installhdrs','exporthdrs','build')}
+          print('APPLE STAGED HEADERS',sum(p.is_file() and p.suffix=='.h' for p in (full/'dst').rglob('*')))
+          print('XNU PHASE CODES',status)
+          hdrs = [p for p in (objroot/'EXPORT_HDRS').rglob('*') if p.is_file()]
+          print('XNU EXPORTED HEADERS',len(hdrs))
+          exported_board = objroot/'EXPORT_HDRS/pexpert/pexpert/arm64/BCM2837.h'
+          if not status['exporthdrs']:
+              assert exported_board.is_file() and exported_board.stat().st_size > 800
+              print('XNU BOARD EXPORT verified',exported_board.stat().st_size,sha(exported_board.read_bytes()))
+          builddir = objroot/'DEVELOPMENT_ARM64_BCM2837'
+          for f in ('_symbol_aliasing.h','_posix_availability.h','xnuVersion','config','mach_assert.h','meta_features.h','Makefile'):
+              chosen = [p for p in objroot.rglob(f) if p.is_file()]
+              if chosen:
+                  print('MAKE GENERATED',f,len(chosen),str(chosen[0].relative_to(objroot)),sha(chosen[0].read_bytes()))
+          macho = collections.Counter()
+          other = collections.Counter()
+          for p in builddir.rglob('*'):
+              if p.suffix not in ('.o','.po','.cpo','.bpo') or not p.is_file():
+                  continue
+              with p.open('rb') as f:
+                  lead = f.read(16)
+              k = p.relative_to(builddir).parts[0]
+              if len(lead)==16 and struct.unpack_from('<4I',lead)==(0xfeedfacf,0x100000c,0xc0000002,1):
+                  macho[k]+=1
+              else:
+                  other[(k,lead[:4].hex())]+=1
+          print('MAKE ARM64E KERNEL OBJECTS',sum(macho.values()),dict(macho))
+          print('MAKE OTHER OBJECT FORMATS',dict(other))
+          for p in objroot.rglob('*.filelist'):
+              if p.name in ('link.filelist','iokit.filelist','pexpert.filelist','osfmk.filelist','bsd.filelist'):
+                  print('MAKE FILELIST',str(p.relative_to(objroot)),len(p.read_bytes().splitlines()))
+          kernel = builddir/'mach.development.bcm2837.unstripped.noctf'
+          print('XNU FINAL TARGET',kernel.name,'exists',kernel.is_file())
+          official = builddir/'osfmk/DEVELOPMENT/Makefile'
+          if official.exists():
+              text = official.read_text()
+              actual = shlex.split(next(s.split('=',1)[1] for s in text.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+              selected = set(re.findall(r'\$\(SOURCE_DIR\)/(osfmk/[^ \n\t\\]+)',text))
+              print('APPLE MAKE CHECK',len(actual),'defines;',len(selected),'osfmk source expressions; flags identical',set(actual)==set(args))
+              print('APPLE MAKE CRITICAL OPTIONS',sorted(a for a in actual if any(k in a for k in ('INTEGRITY','PMAP_PPL','CONFIG_APPLE_AMCC','SIGNING'))))
+              assert selected==norm0 and {'-DCONFIG_PMAP_PPL','-DCONFIG_KERNEL_INTEGRITY'}<=set(actual)
+
+
+          # Cross-check the actual native Makefile OBJS inventory, not arbitrary .o/.cpo files from the bootstrap.
+          manifest_rows = []
+          success_by_component = collections.Counter()
+          miss = collections.defaultdict(list)
+          format_counts = collections.Counter()
+          for group in ('osfmk','bsd','libkern','iokit','pexpert','libsa','security','san'):
+              dd = builddir/group/'DEVELOPMENT'
+              if not (dd/'Makefile').exists():
+                  print('MAKE COMPONENT configuration missing',group)
+                  continue
+              m = (dd/'Makefile').read_text()
+              decl = re.search(r'^OBJS\s*=\s*(.*)',m.replace('\\\n',' '),re.M)
+              assert decl and decl.group(1)
+              unit_names = decl.group(1).split()
+              assert len(unit_names)==len(set(unit_names))
+              for name in unit_names:
+                  assert name==Path(name).name and name.endswith(('.o','.cpo'))
+                  manifest_rows.append(group+'/'+name)
+                  obj = dd/name
+                  if not obj.is_file() or obj.stat().st_size < 32:
+                      miss[group].append(name)
+                      continue
+                  with obj.open('rb') as f:
+                      head=f.read(24)
+                  magic,cpu,subtype,kind = struct.unpack_from('<4I',head)
+                  if (magic,cpu,subtype,kind)==(0xfeedfacf,0x100000c,0xc0000002,1):
+                      family='arm64e-kernel-MachO'
+                  elif magic==0x0b17c0de and cpu==0 and subtype==20 and struct.unpack_from('<I',head,16)[0]==0x100000c and head[20:24]==b'BC\xc0\xde' and kind+20<=obj.stat().st_size:
+                      family='arm64-LLVM-bitcode-not-linked'
+                  else:
+                      family='other-'+head[:16].hex()
+                      miss[group].append(name)
+                  format_counts[family]+=1
+                  if not family.startswith('other-'):
+                      success_by_component[group]+=1
+              print('MAKE COMPONENT',group,'requested',len(unit_names),'checked',success_by_component[group],'missing/other',len(miss[group]),'unresolved',miss[group])
+          print('MAKE FORMATS',dict(format_counts))
+          print('MAKE MANIFEST',len(manifest_rows),sha(('\n'.join(manifest_rows)+'\n').encode()),'checked',sum(success_by_component.values()))
+
+          if any(status.values()):
+              raise SystemExit('Apple XNU make did not pass. The verified public archives are not a kernel.')
+          assert kernel.is_file()
+          data = kernel.read_bytes()
+          assert struct.unpack_from('<4I',data)==(0xfeedfacf,0x100000c,0xc0000002,2)
+          print('XNU MACH EXECUTABLE',len(data),sha(data),'not boot-tested')
+          PY

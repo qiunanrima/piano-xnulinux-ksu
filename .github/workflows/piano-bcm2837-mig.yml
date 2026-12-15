@@ -11,7 +11,7 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
-      - name: Compile DEVELOPMENT ARM64 BCM2837 MIG objects and independent Firehose object
+      - name: Build BCM2837 PExpert, logging consumers, kernel Firehose and MIG objects
         shell: bash
         run: |
           set -euo pipefail
@@ -65,7 +65,10 @@ jobs:
           with fetch('apple-oss-distributions/xnu', 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f',
                      '577f4a220304296332e28c802779e7b5e6a27a46812315aacf61c0269a03e12a') as t:
               extract(t, apple, lambda k: k.endswith(('.h','.defs','.inc')) or
-                      k.startswith(('config/','SETUP/config/','osfmk/conf/')) or
+                      k.startswith(('config/','SETUP/config/','osfmk/conf/','bsd/conf/','libkern/conf/','pexpert/conf/')) or
+                      (k.startswith(('pexpert/arm/','pexpert/gen/')) and k.endswith('.c')) or
+                      k in ('bsd/kern/subr_log.c','libkern/os/log.c','libkern/os/log_encode.c','libkern/os/log_mem.c',
+                            'libkern/os/log_queue.c','makedefs/MakeInc.def') or
                       k in ('tools/vm_sanitize_enforcement.py','osfmk/mach/Makefile','osfmk/device/Makefile'))
           with fetch('Droid-VM/macOS-DroidVM','524d27bf57ae92375aa39e3a81e11727c08973ff',
                      '7083ed950795b6b5db567a1650b20e2064e383efd5f3302950ef61cb9348badf') as t:
@@ -191,10 +194,11 @@ jobs:
               batch = [ok for (ok,_),u in zip(results,units) if u.endswith('_'+kind+'.c')]
               print('MIG',kind,sum(batch),'of',len(batch))
           print('BCM2837 MIG verified',sum(int(ok) for ok,_ in results),'of',len(units))
-          # Independent kernel firehose translation unit; not the libfirehose_kernel.a archive.
+          # Build the Xcode target source list as a static archive for this kernel, without an SDK overlay.
           with fetch('apple-oss-distributions/libdispatch','701f4d1a24ae9c6863901bbbb22624b7d1b87321',
                      'ec62694a01efffb87cce7e66ee448a0f005b1a133eacb4237243bb0d25d4f429') as t:
-              extract(t,base/'dispatch',lambda k:k.endswith(('.h','.inc')) or k=='src/firehose/firehose_buffer.c')
+              extract(t,base/'dispatch',lambda k:k.endswith(('.h','.inc')) or k in ('src/firehose/firehose_buffer.c',
+                      'libdispatch.xcodeproj/project.pbxproj','xcodeconfig/libfirehose_kernel.xcconfig'))
           with fetch('apple-oss-distributions/libplatform','b7ed7cf5cf7dd12b98672435db2225a860f199d8',
                      '3a97539c061b1696c5b27bb887f75364518e1a21f75c2e3d22c95f628e1a4e92') as t:
               extract(t,base/'platform',lambda k:k.startswith(('include/','private/')))
@@ -204,7 +208,146 @@ jobs:
                  '-I'+str(base/'dispatch'),'-I'+str(base/'platform/include'),'-I'+str(base/'platform/private')]
           ok_fh,msg = trial('dispatch/src/firehose/firehose_buffer.c',fh)
           print('Firehose',msg)
-          if not (all(ok for ok,_ in results) and ok_fh):
-              raise SystemExit('At least one required object did not pass')
-          print('Compile-only checks passed. Neither a linked kernel nor a guest boot.')
+
+          # Confirm upstream source/header membership and compiler settings from the pinned Xcode project.
+          pbx = base/'dispatch/libdispatch.xcodeproj/project.pbxproj'
+          xcf = base/'dispatch/xcodeconfig/libfirehose_kernel.xcconfig'
+          assert sha(pbx.read_bytes()) == '17765de2042eab714e37e8f9177a13bed7c2351774d8a386d527064b1d9402ce'
+          assert sha(xcf.read_bytes()) == '562bf3910f7847a7d22ddc692e5a03bf982ccdbf67e4620e919f990eca7ce970'
+          manifest = pbx.read_text()
+          def section(key):
+              return manifest.split('\n\t\t'+key+' = {',1)[1].split('\n\t\t};',1)[0]
+          native = section('6E040C621C499B1B00411A2E /* libfirehose_kernel */')
+          assert 'isa = PBXNativeTarget;' in native and 'productType = "com.apple.product-type.library.static";' in native
+          assert '6E040C5F1C499B1B00411A2E /* Sources */' in native and '6E040C611C499B1B00411A2E /* Headers */' in native
+          src_phase = section('6E040C5F1C499B1B00411A2E /* Sources */')
+          hdr_phase = section('6E040C611C499B1B00411A2E /* Headers */')
+          assert re.findall(r'/\* (\S+) in Sources \*/',src_phase) == ['firehose_buffer.c']
+          assert re.findall(r'/\* (\S+) in Headers \*/',hdr_phase) == ['firehose_buffer_private.h']
+          assert 'OTHER_CFLAGS = -mkernel -nostdinc' in xcf.read_text()
+          assert 'COPY_HEADERS_UNIFDEF_FLAGS = -DKERNEL=1 -DOS_FIREHOSE_SPI=1 -DOS_VOUCHER_ACTIVITY_SPI_TYPES=1 -UOS_VOUCHER_ACTIVITY_SPI' in xcf.read_text()
+          print('Verified public PBXNativeTarget libfirehose_kernel: firehose_buffer.c + firehose_buffer_private.h')
+
+          assert ok_fh
+          dest = base/'out/usr/local/lib/kernel-arm64e'
+          dest.mkdir(parents=True)
+          archive = dest/'libfirehose_kernel.a'
+          fh_obj = base/'objects/firehose_buffer.o'
+          def tool(*args):
+              return run(['xcrun',*args],stdout=sp.PIPE).stdout
+          def names(obj,defined=True):
+              raw = tool('nm','-g','-j','-U' if defined else '-u',obj).decode()
+              return {s.strip() for s in raw.splitlines() if s.strip().startswith('_') and not s.strip().endswith(':')}
+          tool('ar','rcs',archive,fh_obj)
+          members = tool('ar','t',archive).decode().splitlines()
+          assert members == ['firehose_buffer.o'], members
+          assert tool('ar','p',archive,fh_obj.name) == fh_obj.read_bytes()
+          exports = names(archive)
+          required = {'___firehose_buffer_create','___firehose_buffer_tracepoint_reserve','___firehose_buffer_tracepoint_flush',
+                      '___firehose_merge_updates','___firehose_kernel_configuration_valid'}
+          assert required <= exports,sorted(exports)
+          print('ARCHIVE',archive.name,'bytes',archive.stat().st_size,'sha256',sha(archive.read_bytes()),'checked exports',sorted(required))
+          print('FIREHOSE EXTERNALS', sorted(names(fh_obj,False)))
+
+          # The public libdispatch target has a single private header. Run its recorded copy-phase rule.
+          private = base/'kernel-exports/os'
+          private.mkdir(parents=True)
+          header = base/'dispatch/os/firehose_buffer_private.h'
+          cmd = ['unifdef','-DKERNEL=1','-DOS_FIREHOSE_SPI=1','-DOS_VOUCHER_ACTIVITY_SPI_TYPES=1',
+                 '-UOS_VOUCHER_ACTIVITY_SPI',str(header)]
+          copy = sp.run(cmd,capture_output=True)
+          assert copy.returncode in (0,1) and b'__firehose_buffer_create' in copy.stdout, copy.stderr
+          (private/header.name).write_bytes(copy.stdout)
+          print('Public kernel Firehose header sha256='+sha(copy.stdout))
+
+          # Use Apple's MIG_UUHDRS rules for the BSD-side logging consumer.
+          for name in ('mach_port','mach_vm'):
+              generate('mach/'+name+'.defs',[],['-user','/dev/null','-server','/dev/null','-header','install/mach/'+name+'.h'],base)
+
+          # Derive the PExpert and logging source lists from the same Apple configuration program.
+          projects = {}
+          for module in ('pexpert','libkern','bsd'):
+              objdir = base/'obj'/module/'DEVELOPMENT'
+              objdir.mkdir(parents=True)
+              conf = apple/module/'conf'
+              env = dict(os.environ, OBJROOT=str(base/'obj'),SRCROOT=str(apple),SOURCE=str(conf))
+              run(['tcsh','-f',setup/'doconf','-verbose','-c','-cpu','arm64','-soc','bcm2837','-platform','iPhoneOS',
+                   '-d',objdir,'-s',conf,'-m',apple/'config','DEVELOPMENT'],cwd=objdir,env=env)
+              m = (objdir/'Makefile').read_text()
+              defs = shlex.split(next(s.split('=',1)[1] for s in m.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+              assert all(re.fullmatch(r'-D[A-Za-z_][A-Za-z0-9_]*(?:=.*)?',s) for s in defs)
+              assert '-DCONFIG_KERNEL_INTEGRITY' in defs
+              units_mod = sorted(set(re.findall(r'\$\(SOURCE_DIR\)/'+module+r'/([a-zA-Z0-9_/.-]+\.c)\b',m)))
+              assert all('..' not in Path(n).parts and not Path(n).is_absolute() for n in units_mod)
+              projects[module] = (objdir,defs,units_mod)
+              print('SOURCE GROUP',module,len(units_mod),len(defs),sha((objdir/'meta_features.h').read_bytes()))
+              print('C inputs', [s for s in units_mod if module=='pexpert' or s.startswith(('os/log','kern/subr_log'))])
+
+          assert {m:(len(j[1]),len(j[2])) for m,j in projects.items()} == {'pexpert':(174,13),'libkern':(169,49),'bsd':(136,484)}
+          pexp_make = (projects['pexpert'][0]/'Makefile').read_text()
+          pe_order = pexp_make.split('\nOBJS=',1)[1].split('\n\n',1)[0].replace('\\\n',' ').split()
+          assert len(pe_order)==13 and set(pe_order)=={Path(p).stem+'.o' for p in projects['pexpert'][-1]}
+
+          new_includes = ['-I'+str(base/'kernel-exports'),'-I'+str(apple/'libkern/firehose'),'-I'+str(base/'dispatch'),'-I'+str(base/'platform/include'),'-I'+str(base/'platform/private')]
+          modules = {'pexpert':['-DPEXPERT_KERNEL_PRIVATE'],'libkern':['-DLIBKERN_KERNEL_PRIVATE','-DOSALLOCDEBUG=1'],
+                     'bsd':['-DDRIVER_PRIVATE','-D_KERNEL_BUILD','-DKERNEL_BUILD','-DMACH_KERNEL','-DBSD_BUILD','-DBSD_KERNEL_PRIVATE']}
+          def modflags(module):
+              objdir,defs,_ = projects[module]
+              omit = {'-DMACH_KERNEL','-DMACH_KERNEL_PRIVATE',*args,'-I'+str(out),str(out/'meta_features.h'),'-include'}
+              return [a for a in cc if a not in omit] + [
+                  '-fblocks','-D__MACHO__=1','-Dvolatile=__volatile','-DXNU_KERN_EVENT_DATA_IS_VLA',
+                  '-DCURRENT_MACHINE_CONFIG_LC=bcm2837','-include',str(objdir/'meta_features.h'),'-I'+str(objdir),'-I'+str(out),
+                  *defs,*modules[module],*new_includes]
+          jobs = []
+          for module in modules:
+              for name in projects[module][-1]:
+                  if module=='pexpert' or name in {'os/log.c','os/log_mem.c','os/log_queue.c','os/log_encode.c','kern/subr_log.c'}:
+                      jobs.append(('xnu/'+module+'/'+name,modflags(module)))
+
+          assert len(jobs)==18 and len(set(Path(n).stem for n,_ in jobs))==18
+          with cf.ThreadPoolExecutor(max_workers=3) as pool:
+              support = list(pool.map(lambda job:trial(*job),jobs))
+          for ok,msg in support:
+              print(msg)
+          for module in modules:
+              batch = [ok for (ok,_),(p,_) in zip(support,jobs) if p.startswith('xnu/'+module+'/')]
+              print('BCM2837',module,'verified',sum(batch),'of',len(batch))
+
+          ld_mk = (apple/'makedefs/MakeInc.def').read_text()
+          assert '-lfirehose_kernel' in ld_mk and 'lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a' in ld_mk
+          for sdk in (os.environ['HOST_SDK'],os.environ['TARGET_SDK']):
+              support_lib = Path(sdk)/'System/Library/KernelSupport/libBCM2837.os.DEVELOPMENT.a'
+              print('BOARD LIBRARY',Path(sdk).name,support_lib.name,'present' if support_lib.is_file() else 'absent from public SDK')
+          resource = Path(run([*target,'-print-resource-dir'],capture_output=True,text=True).stdout.strip())
+          rt = sorted(p for p in (resource/'lib/darwin').glob('libclang_rt.cc_kext*.a') if p.is_file())
+          for lib in rt:
+              print('TOOLCHAIN RUNTIME',lib.name,tool('lipo','-archs',lib).decode().strip())
+          if not rt:
+              print('No cc_kext archive found in the selected Apple Clang resource directory')
+          if not all(ok for ok,_ in results+support):
+              raise SystemExit('At least one required object did not pass; not attempting aggregate link')
+          consumers = [base/'objects'/n for n in ('log.o','subr_log.o')]
+          needs = set().union(*(names(p,False) for p in consumers))
+          provides = set().union(*(names(p) for p in consumers))
+          assert required <= needs,sorted(required-needs)
+          callbacks = {n for n in names(fh_obj,False) if n.startswith('___firehose_')}
+          assert callbacks and callbacks <= provides,sorted(callbacks-provides)
+          print('FIREHOSE REAL CONSUMERS: satisfied',len(needs & required),'calls and',len(callbacks),'reverse imports',sorted(callbacks))
+          # Perform a relocatable partial link. Retain all external dependencies on the rest of XNU.
+          pe_list = projects['pexpert'][0]/'pexpert.filelist'
+          pe_list.write_text(''.join(str(base/'objects'/n)+'\n' for n in pe_order))
+          inputs = [base/'objects'/(Path(n).stem+'.o') for n in units]
+          inputs += [base/'objects'/(Path(n).stem+'.o') for n,_ in jobs if not n.startswith('xnu/pexpert/')]
+          assert len(inputs)==38 and all(p.is_file() for p in inputs)
+          partial = base/'out/BCM2837-mig-logging-pexpert.partial.o'
+          run(['xcrun','ld','-r','-arch','arm64e','-platform_version','ios','26.0','26.5',
+               '-filelist',pe_list,*inputs,'-L'+str(dest),'-lfirehose_kernel','-o',partial])
+          data = partial.read_bytes()
+          assert struct.unpack_from('<4I',data)==(0xfeedfacf,0x100000c,0xc0000002,1)
+          unresolved = names(partial,False)
+          left = {n for n in unresolved if n.startswith('___firehose_')}
+          assert not left and required <= names(partial),sorted(left)
+          print('PARTIAL LINK:',len(inputs)+len(pe_order),'kernel objects + libfirehose_kernel.a; bytes',len(data),'sha256',sha(data))
+          print('Unresolved Firehose imports:',len(left),'remaining global imports:',len(unresolved))
+          print('Verified relocatable partial link only. No KDK board library, complete kernel or guest boot claimed.')
           PY

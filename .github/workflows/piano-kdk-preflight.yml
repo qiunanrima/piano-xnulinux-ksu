@@ -1,0 +1,57 @@
+name: Piano SDK and KDK preflight
+on:
+  push:
+    branches: ['build/piano-kdk-preflight']
+permissions: {}
+jobs:
+  preflight:
+    if: github.repository == 'qiunanrima/piano-xnulinux-ksu' && github.ref == 'refs/heads/build/piano-kdk-preflight'
+    runs-on: macos-26
+    timeout-minutes: 4
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      EXPECTED_SDK: '26.5'
+      EXPECTED_KDK: '25F84'
+      KDKROOT: ${{ vars.PIANO_KDKROOT }}
+    steps:
+      - name: Check iPhoneOS SDK and compile a small arm64e object
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "TARGET_SDK_VERSION=$SDK_VERSION"
+          test "$SDK_VERSION" = "$EXPECTED_SDK"
+          printf '%s\n' '#include <sys/types.h>' 'int piano_sdk_probe(void) { return sizeof(off_t); }' |
+            xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot "$SDKROOT" -mkernel -x c -c -o "$RUNNER_TEMP/piano-sdk-probe.o" -
+          file "$RUNNER_TEMP/piano-sdk-probe.o"
+          echo 'SDK_COMPILE=passed'
+      - name: Check exact KDK without downloading or publishing it
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          if [[ -z "${KDKROOT:-}" ]]; then
+            candidates=(/Library/Developer/KDKs/KDK_*_"${EXPECTED_KDK}".kdk)
+            if (( ${#candidates[@]} != 1 )); then
+              echo "::error::Expected one local KDK for $EXPECTED_KDK; found ${#candidates[@]}. No kernel compilation was started."
+              exit 1
+            fi
+            KDKROOT="${candidates[0]}"
+          fi
+          [[ -d "$KDKROOT" && "$(basename "$KDKROOT")" == KDK_*_"$EXPECTED_KDK".kdk ]] || {
+            echo "::error::The supplied KDKROOT must identify the expected build $EXPECTED_KDK."
+            exit 1
+          }
+          private_headers="$KDKROOT/System/Library/Frameworks/Kernel.framework/PrivateHeaders"
+          missing=0
+          for name in TrustCache/API.h CoreEntitlements/V2/API.h CoreEntitlements/V2/Kernel.h CodeSignature/Entitlements.h TrustedExecutionMonitor/API.h; do
+            if [[ ! -f "$private_headers/$name" ]]; then
+              echo "::error::Missing $name in the KDK private headers"
+              missing=1
+            fi
+          done
+          test "$missing" -eq 0
+          echo 'KDK_PATHS=present (not a signature or ABI test)'

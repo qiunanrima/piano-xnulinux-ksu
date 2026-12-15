@@ -44,14 +44,14 @@ for i in range(n):
                 sz,off=struct.unpack_from('<QI',d,b+40)
                 starts=d[off:off+sz]
     j+=siz
-assert segments['__TEXT']==0x100000000 and segments['__DATA']==0x100008000
+assert segments['__TEXT']==0x10000000 and segments['__DATA']==0x10008000
 assert starts is not None and len(starts)>=8
 print(f"segments={segments} thread_starts_bytes={len(starts)} payload={starts.hex()}")
 PY
 python3 verify.py user.o
 python3 verify.py kernel.o
 status=0
-"$ld" -fatal_warnings -arch arm64e -preload -Z -platform_version ios 17.0 17.0 -e _fixture_start -segaddr __TEXT 0x100000000 -segaddr __DATA 0x100008000 -threaded_starts_section -o kernel.macho kernel.o || status=$?
+"$ld" -fatal_warnings -arch arm64e -preload -Z -platform_version ios 17.0 17.0 -e _fixture_start -segaddr __TEXT 0x10000000 -segaddr __DATA 0x10008000 -threaded_starts_section -o kernel.macho kernel.o || status=$?
 echo "APPLE_STRICT_LINK_STATUS=$status"
 test "$status" = 0
 python3 verify.py kernel.macho inspect-layout

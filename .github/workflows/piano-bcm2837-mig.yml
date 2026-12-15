@@ -746,6 +746,23 @@ jobs:
           fix(pr,'win = (uint32_t)(win * cubic_beta);','win = (uint32_t)((float)win * cubic_beta);')
           print('XNU diagnostics, scalar, and user-frame conversions checked')
 
+          # Use the same integer-cookie path as the six other SYSTRACE_SYSNUM call sites.
+          st='bsd/dev/dtrace/systrace.c'
+          assert (apple/st).read_text().count('SYSTRACE_SYSNUM((uintptr_t)parg)')==6
+          fix(st,'SYSTRACE_SYSNUM(parg)','SYSTRACE_SYSNUM((uintptr_t)parg)')
+          # The legacy CacheConfigSize ABI takes a 32-bit output address, not an integer cookie!
+          # Reject a non-representable address before the callback. Never truncate a pointer.
+          cc='osfmk/arm/caches.c'
+          abi='typedef void (*cache_dispatch_t)(cpu_id_t cpu_id, unsigned int select, unsigned int param0, unsigned int param1);'
+          assert abi in (apple/'osfmk/arm/machine_routines.h').read_text()
+          registrars=(apple.parent/'drivers/ArmCpu/ArmCpu.cpp').read_text()
+          assert registrars.count('ml_processor_info_t info = {};')==2 and 'platform_cache_dispatch' not in registrars
+          fix(cc,'#include <arm/caches_internal.h>','#include <arm/caches_internal.h>\n#include <kern/panic_call.h>\n#include <os/overflow.h>')
+          save='\t\t\tcpu_data_ptr->cpu_cache_dispatch(cpu_data_ptr->cpu_id, CacheConfig, CacheConfigSize, (unsigned int)&cache_size);'
+          checked='\t\t\tunsigned int cache_size_out;\n\t\t\tif (os_convert_overflow((uintptr_t)&cache_size, &cache_size_out)) {\n\t\t\t\tpanic("platform_cache_init: legacy cache output address exceeds callback ABI");\n\t\t\t}\n'
+          fix(cc,save,checked+save.replace('(unsigned int)&cache_size','cache_size_out'))
+          print('XNU checked legacy cache output address; registered dispatchers in these two ArmCpu paths: none; trace cookie uses the existing six-site convention')
+
           # DVM's documented Xcode naming/style options only. All other warnings stay fatal.
           style='reserved-identifier pre-c11-compat missing-designated-field-initializers suggest-override unnecessary-virtual-specifier suggest-destructor-override ms-bitfield-padding'.split()
           assert all('-Wno-'+k in board_recipe for k in style)
@@ -833,6 +850,10 @@ jobs:
                       print('MISSING INPUT',phase,n,h[:210])
               for s in out[-10:]:
                   print('MAKE TAIL',s[:290])
+              # Audit distinct failed Make targets independently of header diagnostic counts.
+              if phase=='build':
+                  failed = sorted(set(re.findall(r'\*\*\* \[(?:[^/\]\n]*/)*([A-Za-z0-9_+.-]+[.](?:o|cpo))\] Error [1-9]',text)))
+                  print('MAKE FAILED TARGETS',len(failed),failed[:120])
               return p.returncode
 
           status = {phase:buildphase(phase) for phase in ('setup','installhdrs','exporthdrs','build')}

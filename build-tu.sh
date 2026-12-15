@@ -40,7 +40,7 @@ configure() (
   gcc -std=gnu11 -D_GNU_SOURCE -DYY_NO_INPUT -I"$setup" -I. \
     "$setup/externs.c" "$setup/main.c" "$setup/mkheaders.c" "$setup/mkioconf.c" \
     "$setup/mkmakefile.c" "$setup/openp.c" "$setup/searchp.c" lexer.yy.c parser.c -o config
-  export OBJROOT="$objroot" SRCROOT="$src"
+  export OBJROOT="$objroot" SRCROOT="$src" SOURCE="$src/osfmk/conf"
   cd "$out"
   tcsh -f "$setup/doconf" -c -cpu arm64 -soc vmapple -platform iPhoneOS \
     -d "$out" -s "$src/osfmk/conf" -m "$src/config" DEVELOPMENT
@@ -57,8 +57,8 @@ set +e
 clang-18 --target=arm64e-apple-ios17.0 -std=gnu11 -ffreestanding -nostdlibinc \
   -DKERNEL -DKERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DMACH_KERNEL_PRIVATE -DPRIVATE \
   -DDEVELOPMENT=1 -DDEBUG=0 -DVMAPPLE \
-  -I"$out" -I"$src/osfmk/libsa" -I"$src" -I"$src/osfmk" -I"$src/bsd" -I"$src/pexpert" \
-  -I"$src/libkern" -I"$src/iokit" -I"$src/EXTERNAL_HEADERS" \
+  -I"$out" -I"$src" -I"$src/osfmk" -I"$src/bsd" -I"$src/pexpert" \
+  -I"$src/libkern" -I"$src/iokit" -I"$src/EXTERNAL_HEADERS" -I"$src/osfmk/libsa" \
   -c "$src/osfmk/arm64/arm_vm_init.c" -o "$work/arm_vm_init.o"
 compile_status=$?
 set -e

@@ -1,0 +1,23 @@
+name: Piano XNU real translation unit
+'on':
+  push:
+    branches:
+      - build/piano-xnu-tu
+permissions:
+  contents: read
+jobs:
+  xnu-tu:
+    if: github.ref == 'refs/heads/build/piano-xnu-tu'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install compiler and upstream configuration generator tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             clang-18 llvm-18 gcc bison flex tcsh unifdef
+      - name: Compile actual candidate arm_vm_init.c with generated configuration
+        run: bash build-tu.sh
+

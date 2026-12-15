@@ -1,0 +1,299 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -26,7 +26,9 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
++extern volatile unsigned long long port_crumb; /* port bring-up breadcrumb (link_compat.c) */
+ #include <mach_kdp.h>
++#include <linux64/linux64.h>
+ #include <debug.h>
+ 
+ #include <kern/assert.h>
+@@ -395,6 +397,21 @@
+ 	return pa - gPhysBase + gVirtBase;
+ }
+ 
++pmap_paddr_t linux64_el0_ptov_vtop(vm_offset_t va);
++pmap_paddr_t
++linux64_el0_ptov_vtop(vm_offset_t va)
++{
++	for (size_t i = 0; (i < PTOV_TABLE_SIZE) && (ptov_table[i].len != 0); i++) {
++		if ((va >= ptov_table[i].va) && (va < (ptov_table[i].va + ptov_table[i].len))) {
++			return (pmap_paddr_t)(va - ptov_table[i].va) + ptov_table[i].pa;
++		}
++	}
++	if ((va >= gVirtBase) && (va < (gVirtBase + real_phys_size))) {
++		return (pmap_paddr_t)(va - gVirtBase) + gPhysBase;
++	}
++	return 0;
++}
++
+ vm_map_address_t
+ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+ {
+@@ -419,6 +436,7 @@
+ 	}
+ 	return pa - gPhysBase + gVirtBase;
+ }
++
+ 
+ vm_offset_t
+ ml_static_vtop(vm_offset_t va)
+@@ -1629,6 +1647,25 @@
+ 	ptov_table_entry temp_ptov_table[PTOV_TABLE_SIZE];
+ 	bzero(temp_ptov_table, sizeof(temp_ptov_table));
+ 
++	if (linux64_el0) {
++		/*
++		 * Pure EL0 host: reuse the permanent 2 MiB linear aperture
++		 * [gVirtBase, gVirtBase + real_phys_size) directly as physmap so
++		 * large-RAM boots (>= 6 GiB) do not duplicate physmap VA space.
++		 */
++		if (segLOWEST > gVirtBase) {
++			arm_vm_page_granular_RWNX(gVirtBase, segLOWEST - gVirtBase,
++			    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++		}
++		arm_vm_page_granular_RWNX(end_kern, (gVirtBase + real_phys_size) - end_kern,
++		    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
++		temp_ptov_table[0].pa = gPhysBase;
++		temp_ptov_table[0].va = gVirtBase;
++		temp_ptov_table[0].len = real_phys_size;
++		memcpy(ptov_table, temp_ptov_table, sizeof(ptov_table));
++		return;
++	}
++
+ 	// Will be handed back to VM layer through ml_static_mfree() in arm_vm_prot_finalize()
+ 	arm_vm_physmap_slide(temp_ptov_table, gVirtBase, segLOWEST - gVirtBase, AP_RWNA,
+ 	    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
+@@ -1681,6 +1718,16 @@
+ 	}
+ 
+ 	/* tighten permissions on kext read only data and code */
++#ifdef BCM2837
++	/*
++	 * port: with 4 KiB pages the kernel's own __TEXT, which sits inside the collection's __PRELINK_TEXT, is large enough to have been
++	 * mapped with the contiguous hint; re-protecting it here without the hint trips the active-mapping assert. It is already RNX.
++	 */
++	if (kernel_mach_header_is_in_fileset(&_mh_execute_header) && segTEXTB >= segPRELINKTEXTB && segTEXTB + segSizeTEXT <= segPRELINKTEXTB + segSizePRELINKTEXT) {
++		arm_vm_page_granular_RNX(segPRELINKTEXTB, segTEXTB - segPRELINKTEXTB, ARM64_GRANULE_ALLOW_BLOCK);
++		arm_vm_page_granular_RNX(segTEXTB + segSizeTEXT, segPRELINKTEXTB + segSizePRELINKTEXT - (segTEXTB + segSizeTEXT), ARM64_GRANULE_ALLOW_BLOCK);
++	} else
++#endif
+ 	arm_vm_page_granular_RNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK);
+ 	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
+ 
+@@ -1823,6 +1870,7 @@
+ 	/*
+ 	 * Get the virtual and physical kernel-managed memory base from boot_args.
+ 	 */
++	port_crumb = 30;
+ 	gVirtBase = args->virtBase;
+ 	gPhysBase = args->physBase;
+ #if KASAN
+@@ -1862,10 +1910,19 @@
+ #endif
+ 
+ 	// Slide the physical aperture to a random page-aligned location within the slide range
++	port_crumb = 50;
+ 	uint64_t physmap_slide = early_random() & ARM64_PHYSMAP_SLIDE_MASK & ~((uint64_t)PAGE_MASK);
+ 	assert(physmap_slide < ARM64_PHYSMAP_SLIDE_RANGE);
++	port_crumb = 51;
+ 
+ 	physmap_base += physmap_slide;
++	if (linux64_el0) {
++		/*
++		 * Pure EL0 host: reuse the already-mapped permanent 2 MiB linear
++		 * aperture [gVirtBase, gVirtBase + real_phys_size) as physmap.
++		 */
++		physmap_base = gVirtBase;
++	}
+ 
+ #if XNU_MONITOR
+ 	physmap_base = ROUND_TWIG(physmap_base);
+@@ -1886,8 +1943,13 @@
+ 	static_memory_end = phystokv(args->topOfKernelData);
+ 	physmap_end = physmap_base + real_phys_size;
+ #else
+-	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+-	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++	if (linux64_el0) {
++		physmap_end = gVirtBase + real_phys_size;
++		static_memory_end = ROUND_TWIG(gVirtBase + real_phys_size);
++	} else {
++		static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
++		physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++	}
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -1914,6 +1976,7 @@
+ 
+ 	boot_tte = (tt_entry_t *)&bootstrap_pagetables;
+ 	boot_ttep = kvtophys((vm_offset_t)boot_tte);
++	port_crumb = 52;
+ 
+ #if DEVELOPMENT || DEBUG
+ 	/* Sanity check - assert that BOOTSTRAP_TABLE_SIZE is sufficiently-large to
+@@ -1942,11 +2005,13 @@
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+ 	arm_replace_identity_map();
++	port_crumb = 31;
+ #endif
+ 
+ 	/* Initialize invalid tte page */
+ 	invalid_tte = (tt_entry_t *)alloc_ptpage(TRUE);
+ 	invalid_ttep = kvtophys((vm_offset_t)invalid_tte);
++	port_crumb = 53;
+ 	bzero(invalid_tte, ARM_PGBYTES);
+ 
+ 	/*
+@@ -1972,6 +2037,7 @@
+ 	 *   the so called physical aperture should be statically mapped
+ 	 */
+ 	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	port_crumb = 32;
+ 
+ #if defined(ARM_LARGE_MEMORY)
+ 	/*
+@@ -1980,12 +2046,14 @@
+ 	 *   the rest of the kernel virtual address space
+ 	 */
+ 	init_ptpages(cpu_tte, physmap_base, ROUND_L1(physmap_end), TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	port_crumb = 33;
+ #endif
+ 
+ 
+ #if __ARM_KERNEL_PROTECT__
+ 	/* Expand the page tables to prepare for the EL0 mappings. */
+ 	arm_vm_expand_kernel_el0_mappings();
++	port_crumb = 34;
+ #endif /* __ARM_KERNEL_PROTECT__ */
+ 
+ 	/*
+@@ -2088,6 +2156,7 @@
+ 	end_kern = round_page(segHIGHESTKC ? segHIGHESTKC : getlastkerneladdr()); /* Force end to next page */
+ 
+ 	vm_set_page_size();
++	port_crumb = 35;
+ 
+ 	vm_kernel_base = segTEXTB;
+ 	vm_kernel_top = (vm_offset_t) &last_kernel_symbol;
+@@ -2122,6 +2191,7 @@
+ 	vm_prelink_edata = segPRELINKDATAB + segSizePRELINKDATA;
+ 
+ 	arm_vm_prot_init(args);
++	port_crumb = 36;
+ 
+ 	/*
+ 	 * Initialize the page tables for the low globals:
+@@ -2152,6 +2222,7 @@
+ 	 * With legacy 3 level table systems we never mapped more than a single L1 entry so this may be dead code
+ 	 */
+ 	init_ptpages(cpu_tte, dynamic_memory_begin, VM_MAX_KERNEL_ADDRESS, TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	port_crumb = 37;
+ #endif
+ 
+ #if KASAN
+@@ -2162,13 +2233,57 @@
+ #endif /* KASAN */
+ 
+ 	arm_vm_physmap_init(args);
+-	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+-
++	port_crumb = 38;
++	{
++		if (linux64_hook) {
++			if (!linux64_el0) {
++				/*
++				 * LINUX64 (xnulinux): TTBR1 is Linux's. The host installs XNU's kernel L1 entries
++				 * (the kernel VA range only) into Linux's top-level L1 table; TTBR0 stays Linux's.
++				 */
++				linux64_call(LINUX64_CALL_KERNEL_TABLES, cpu_tte);
++			} else {
++				/*
++				 * Pure EL0 host: mirror any ptov_table[] entry outside the already-mapped
++				 * permanent linear aperture [gVirtBase, gVirtBase + real_phys_size).
++				 */
++				for (size_t i = 0; (i < PTOV_TABLE_SIZE) && (ptov_table[i].len != 0); i++) {
++					if (ptov_table[i].va >= gVirtBase &&
++					    ptov_table[i].va + ptov_table[i].len <= gVirtBase + real_phys_size) {
++						continue;
++					}
++					struct linux64_map_req req = {
++						.va = ptov_table[i].va,
++						.pa = ptov_table[i].pa,
++						.size = ptov_table[i].len,
++						.prot = LINUX64_PROT_READ | LINUX64_PROT_WRITE,
++					};
++					linux64_call(LINUX64_CALL_KMAP, &req);
++					if (req.result < 0) {
++						panic("linux64_el0: boot physmap KMAP failed va=0x%llx pa=0x%llx len=0x%llx err=%lld",
++						    (unsigned long long)req.va, (unsigned long long)req.pa,
++						    (unsigned long long)req.size, (long long)req.result);
++					}
++				}
++			}
++		} else {
++			set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
++		}
++	}
++	port_crumb = 39;
++
++#if XNU_MONITOR
+ 	ml_enable_monitor();
+-
+-	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
++#endif
++
++	{
++		if (!linux64_hook) {
++			set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
++		}
++	}
+ 
+ 	flush_mmu_tlb();
++	port_crumb = 40;
+ 	kva_active = TRUE;
+ 	// global table pointers may need to be different due to physical aperture remapping
+ 	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
+@@ -2231,9 +2346,14 @@
+ 		vm_kernel_etext = segTEXTEXECB + segSizeTEXTEXEC;
+ 		vm_kernel_slid_top = vm_slinkedit;
+ 	} else {
+-		assert(segDATACONSTB == segTEXTB + segSizeTEXT);
+-		assert(segTEXTEXECB == segDATACONSTB + segSizeDATACONST);
+-		vm_kernel_etext = segTEXTB + segSizeTEXT + segSizeDATACONST + segSizeTEXTEXEC;
++		if (linux64_hook) {
++			/* LINUX64: this kernel is linked with the KC segment layout (k27): segments are not adjacent. */
++			vm_kernel_etext = segTEXTEXECB + segSizeTEXTEXEC;
++		} else {
++			assert(segDATACONSTB == segTEXTB + segSizeTEXT);
++			assert(segTEXTEXECB == segDATACONSTB + segSizeDATACONST);
++			vm_kernel_etext = segTEXTB + segSizeTEXT + segSizeDATACONST + segSizeTEXTEXEC;
++		}
+ 		vm_kernel_slid_top = vm_prelink_einfo;
+ 	}
+ 
+@@ -2266,6 +2386,7 @@
+ #endif
+ #endif
+ 	pmap_bootstrap(dynamic_memory_begin);
++	port_crumb = 41;
+ 
+ 	disable_preemption();
+ 
+@@ -2388,10 +2509,12 @@
+ 
+ #if XNU_MONITOR
+ 	pmap_static_allocations_done();
++	port_crumb = 42;
+ #endif
+ 	first_avail = avail_start;
+ 	patch_low_glo_static_region(args->topOfKernelData, avail_start - args->topOfKernelData);
+ 	enable_preemption();
++	port_crumb = 43;
+ }
+ 
+ /*

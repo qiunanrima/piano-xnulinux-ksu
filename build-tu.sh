@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$PWD"
+work="$RUNNER_TEMP/piano-xnu-tu"
+mkdir -m 700 "$work"
+sha=ac9718fb1af618d5ce8678d0dc6e8a58f252216f
+src="$work/xnu-$sha"
+archive="$work/apple-xnu.tar.gz"
+curl --fail --location --proto '=https' --proto-redir '=https' --max-time 90 -o "$archive" "https://codeload.github.com/apple-oss-distributions/xnu/tar.gz/$sha"
+printf '%s  %s\n' 577f4a220304296332e28c802779e7b5e6a27a46812315aacf61c0269a03e12a "$archive" | sha256sum -c -
+tar --extract --gzip --file "$archive" --directory "$work" --no-same-owner --no-same-permissions
+cd "$root"
+sha256sum -c inputs.sha256
+git -C "$src" apply --check "$root/source-tu-compat.patch"
+git -C "$src" apply "$root/source-tu-compat.patch"
+git -C "$src" apply --check "$root/0024-linux64-bound-mode2-boot-pages.patch"
+git -C "$src" apply "$root/0024-linux64-bound-mode2-boot-pages.patch"
+grep -F 'linux64_m2_boot_v1' "$src/osfmk/arm64/arm_vm_init.c" | head -1
+! grep -Eq 'k27_amfi_page_shift|guarded && !linux64_hook' "$src/osfmk/arm64/arm_vm_init.c"
+heads="$src/EXTERNAL_HEADERS/linux64"; mkdir -p "$heads"
+cp "$root/linux64_m2_boot.h" "$heads/"
+header_pin=https://raw.githubusercontent.com/qiunanrima/piano-xnulinux-ksu/526a101e80aad3344e8a1fd1e1fd4c196d444070/xnu-patches/include
+curl --fail --silent --show-error --proto '=https' --max-time 45 -o "$heads/linux64.h" "$header_pin/linux64.h"
+curl --fail --silent --show-error --proto '=https' --max-time 45 -o "$heads/linux64_abi.h" "$header_pin/linux64_abi.h"
+(
+ cd "$heads"
+ printf '%s\n' 'ce263aff70a52cd8a7b57351a73a27d03a9f9351bec64cac3f01228f968f2be5  linux64.h' \
+   '4dca319ef159de2f8b63ecf5a9c5c7110bd8e39ca2182cfa98592d6242e7b8b3  linux64_abi.h' | sha256sum -c -
+)
+objroot="$work/obj"
+gen="$objroot/SETUP/config"
+out="$objroot/DEVELOPMENT"
+mkdir -p "$gen" "$out"
+configure() (
+  set -e
+  cd "$gen"
+  setup="$src/SETUP/config"
+  bison -y -d -o parser.c "$setup/parser.y"
+  flex --header-file=lexer.yy.h -o lexer.yy.c "$setup/lexer.l"
+  gcc -std=gnu11 -D_GNU_SOURCE -DYY_NO_INPUT -I"$setup" -I. \
+    "$setup/externs.c" "$setup/main.c" "$setup/mkheaders.c" "$setup/mkioconf.c" \
+    "$setup/mkmakefile.c" "$setup/openp.c" "$setup/searchp.c" lexer.yy.c parser.c -o config
+  export OBJROOT="$objroot" SRCROOT="$src"
+  cd "$out"
+  tcsh -f "$setup/doconf" -c -cpu arm64 -soc vmapple -platform iPhoneOS \
+    -d "$out" -s "$src/osfmk/conf" -m "$src/config" DEVELOPMENT
+  test -s "$out/mach_kdp.h"
+  echo 'Generated mach_kdp.h through upstream config; not a stand-in.'
+)
+set +e
+configure 2>&1 | tee "$work/configure.log"
+generator_status="${PIPESTATUS[0]}"
+set -e
+echo "CONFIG_GENERATOR_EXIT=$generator_status"
+clang-18 --version
+set +e
+clang-18 --target=arm64e-apple-ios17.0 -std=gnu11 -ffreestanding \
+  -DKERNEL -DKERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DMACH_KERNEL_PRIVATE -DPRIVATE \
+  -DDEVELOPMENT=1 -DDEBUG=0 -DVMAPPLE \
+  -I"$out" -I"$src" -I"$src/osfmk" -I"$src/bsd" -I"$src/pexpert" \
+  -I"$src/libkern" -I"$src/iokit" -I"$src/EXTERNAL_HEADERS" \
+  -c "$src/osfmk/arm64/arm_vm_init.c" -o "$work/arm_vm_init.o"
+compile_status=$?
+set -e
+echo "CLANG_EXIT=$compile_status"
+test "$generator_status" = 0
+test "$compile_status" = 0
+test -s "$work/arm_vm_init.o"
+llvm-nm-18 "$work/arm_vm_init.o" | grep -E '_linux64_m2_boot_v1$'
+sha256sum "$work/arm_vm_init.o"
+echo 'Actual XNU DEVELOPMENT translation unit compiled; no full kernel, no boot result.'
+

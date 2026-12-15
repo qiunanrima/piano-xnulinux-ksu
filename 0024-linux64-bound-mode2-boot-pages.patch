@@ -1,0 +1,59 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -479,4 +479,24 @@
+ 		return vaddr;
+ 	}
++}
++
++/* This optional host registration is filled before arm_init. */
++#include <linux64/linux64_m2_boot.h>
++struct linux64_m2_domain linux64_m2_boot_v1 = { LINUX64_M2_QUERY, 0, 0, 0, 0 };
++static boolean_t linux64_m2_boot_active;
++
++/* Only call immediately after alloc_ptpage(), while building software tables. */
++static pmap_paddr_t
++linux64_new_boot_table_pa(vm_offset_t va)
++{
++	unsigned long long pa;
++	if (!linux64_m2_boot_active) {
++		return kvtophys(va);
++	}
++	if (!linux64_m2_new_page(&linux64_m2_boot_v1, va, avail_start, &pa) ||
++	    (pa & ARM_TTE_TABLE_MASK) != pa) {
++		panic("LINUX64: invalid mode2 bootstrap table page");
++	}
++	return (pmap_paddr_t)pa;
+ }
+ 
+@@ -1028,5 +1048,5 @@
+ 			ppte = (pt_entry_t*)alloc_ptpage(pa_offset == 0);
+ 			bzero(ppte, ARM_PGBYTES);
+-			ppte_phys = kvtophys((vm_offset_t)ppte);
++			ppte_phys = linux64_new_boot_table_pa((vm_offset_t)ppte);
+ 
+ 			*tte2 = pa_to_tte(ppte_phys) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
+@@ -1784,5 +1804,5 @@
+ 			/* Allocate a page and setup L1 Table TTE in L1 */
+ 			ptpage_vaddr = alloc_ptpage(static_map);
+-			*l1_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | table_attrs;
++			*l1_tte = (linux64_new_boot_table_pa(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | table_attrs;
+ 			bzero((void *)ptpage_vaddr, ARM_PGBYTES);
+ 		}
+@@ -1931,4 +1951,11 @@
+ 	 */
+ 	first_avail_phys = avail_start = args->topOfKernelData;
++	if (linux64_hook && linux64_m2_boot_v1.state != LINUX64_M2_QUERY) {
++		if (!linux64_m2_matches(&linux64_m2_boot_v1, !!linux64_hook, linux64_el0,
++		    ARM_PGBYTES, gVirtBase, gPhysBase, real_phys_size, avail_start)) {
++			panic("LINUX64: inconsistent mode2 bootstrap domain");
++		}
++		linux64_m2_boot_active = TRUE;
++	}
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -2132,4 +2159,5 @@
+ 
+ 	arm_vm_physmap_init(args);
++	linux64_m2_boot_active = FALSE;
+ 	port_crumb = 38;
+ 	{

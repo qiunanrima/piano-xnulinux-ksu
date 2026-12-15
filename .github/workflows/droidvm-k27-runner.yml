@@ -1,0 +1,53 @@
+name: DroidVM k27 public source preflight
+on:
+  push:
+    branches: ['ci/droidvm-k27-runner']
+    paths: ['.github/workflows/droidvm-k27-runner.yml']
+permissions: {}
+jobs:
+  public-preflight:
+    if: github.ref == 'refs/heads/ci/droidvm-k27-runner'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Verify Ubuntu, Docker, space and pinned source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          . /etc/os-release
+          test "$ID" = ubuntu && test "$VERSION_ID" = '24.04'
+          printf 'RUNNER=%s %s\n' "$PRETTY_NAME" "$(uname -m)"
+          printf 'DOCKER_SERVER=%s\n' "$(docker info --format '{{.ServerVersion}}')"
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          printf 'TEMP_FREE_GIB=%s\n' "$((free_kib / 1024 / 1024))"
+          test "$free_kib" -ge 4194304 || { echo 'Source preflight needs at least 4 GiB free'; exit 1; }
+          work=$(mktemp -d "$RUNNER_TEMP/k27-public.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          pin_git() {
+            git init -q "$1"
+            git -C "$1" -c core.hooksPath=/dev/null fetch -q --depth 1 "$2" "$3"
+            git -C "$1" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          pin_git "$work/droidvm" https://github.com/Droid-VM/macOS-DroidVM.git 524d27bf57ae92375aa39e3a81e11727c08973ff
+          pin_git "$work/xnu" https://github.com/apple-oss-distributions/xnu.git ac9718fb1af618d5ce8678d0dc6e8a58f252216f
+          python3 - "$work/droidvm" "$work/xnu" <<'PY'
+          import json, pathlib, subprocess, sys
+          droid, xnu = map(pathlib.Path, sys.argv[1:])
+          lock = json.loads((droid/'configs/env.lock.json').read_text())
+          assert lock['git']['xnu']['commit'] == 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
+          spec = lock['x12377']
+          assert spec['k27_tree'] == '632705336e4926496a8594ace957b0271b1cd7be'
+          series = [p for pattern in spec['series'] for p in sorted((droid/spec['patches']).glob(pattern))]
+          assert series and len(set(series)) == len(series)
+          subprocess.run(['git','-C',str(xnu),'-c','core.hooksPath=/dev/null','-c','user.name=source-preflight',
+                          '-c','user.email=source-preflight@localhost','am','-q','--committer-date-is-author-date',
+                          *map(str, series)], check=True)
+          tree = subprocess.check_output(['git','-C',str(xnu),'rev-parse','HEAD^{tree}'], text=True).strip()
+          assert tree == spec['k27_tree'], (tree, spec['k27_tree'])
+          print(f'K27_PATCHED_PUBLIC_TREE={tree} PATCH_COUNT={len(series)}')
+          PY
+          echo 'Scope: public source reconstruction only. No SDK, KDK, kernel build or boot.'

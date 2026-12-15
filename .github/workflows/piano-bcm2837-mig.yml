@@ -228,27 +228,6 @@ jobs:
           assert 'COPY_HEADERS_UNIFDEF_FLAGS = -DKERNEL=1 -DOS_FIREHOSE_SPI=1 -DOS_VOUCHER_ACTIVITY_SPI_TYPES=1 -UOS_VOUCHER_ACTIVITY_SPI' in xcf.read_text()
           print('Verified public PBXNativeTarget libfirehose_kernel: firehose_buffer.c + firehose_buffer_private.h')
 
-          assert ok_fh
-          dest = base/'out/usr/local/lib/kernel-arm64e'
-          dest.mkdir(parents=True)
-          archive = dest/'libfirehose_kernel.a'
-          fh_obj = base/'objects/firehose_buffer.o'
-          def tool(*args):
-              return run(['xcrun',*args],stdout=sp.PIPE).stdout
-          def names(obj,defined=True):
-              raw = tool('nm','-g','-j','-U' if defined else '-u',obj).decode()
-              return {s.strip() for s in raw.splitlines() if s.strip().startswith('_') and not s.strip().endswith(':')}
-          tool('ar','rcs',archive,fh_obj)
-          members = tool('ar','t',archive).decode().splitlines()
-          assert members == ['firehose_buffer.o'], members
-          assert tool('ar','p',archive,fh_obj.name) == fh_obj.read_bytes()
-          exports = names(archive)
-          required = {'___firehose_buffer_create','___firehose_buffer_tracepoint_reserve','___firehose_buffer_tracepoint_flush',
-                      '___firehose_merge_updates','___firehose_kernel_configuration_valid'}
-          assert required <= exports,sorted(exports)
-          print('ARCHIVE',archive.name,'bytes',archive.stat().st_size,'sha256',sha(archive.read_bytes()),'checked exports',sorted(required))
-          print('FIREHOSE EXTERNALS', sorted(names(fh_obj,False)))
-
           # The public libdispatch target has a single private header. Run its recorded copy-phase rule.
           private = base/'kernel-exports/os'
           private.mkdir(parents=True)
@@ -312,6 +291,29 @@ jobs:
           for module in modules:
               batch = [ok for (ok,_),(p,_) in zip(support,jobs) if p.startswith('xnu/'+module+'/')]
               print('BCM2837',module,'verified',sum(batch),'of',len(batch))
+
+          assert ok_fh
+          dest = base/'out/usr/local/lib/kernel-arm64e'
+          dest.mkdir(parents=True)
+          archive = dest/'libfirehose_kernel.a'
+          fh_obj = base/'objects/firehose_buffer.o'
+          def tool(*args):
+              return run(['xcrun',*args],stdout=sp.PIPE).stdout
+          def names(obj,defined=True):
+              raw = tool('nm','-g','-j','-U' if defined else '-u',obj).decode()
+              return {s.strip() for s in raw.splitlines() if s.strip().startswith('_') and not s.strip().endswith(':')}
+          tool('ar','rcs',archive,fh_obj)
+          members = tool('ar','t',archive).decode().splitlines()
+          assert members == ['__.SYMDEF SORTED','firehose_buffer.o'], members
+          print('Apple ar verified sorted index + one target member:',members)
+          unpacked = tool('ar','p',archive,fh_obj.name)
+          assert unpacked == fh_obj.read_bytes(), (len(unpacked), sha(unpacked))
+          exports = names(archive)
+          required = {'___firehose_buffer_create','___firehose_buffer_tracepoint_reserve','___firehose_buffer_tracepoint_flush',
+                      '___firehose_merge_updates','___firehose_kernel_configuration_valid'}
+          assert required <= exports,sorted(exports)
+          print('ARCHIVE',archive.name,'bytes',archive.stat().st_size,'sha256',sha(archive.read_bytes()),'checked exports',sorted(required))
+          print('FIREHOSE EXTERNALS', sorted(names(fh_obj,False)))
 
           ld_mk = (apple/'makedefs/MakeInc.def').read_text()
           assert '-lfirehose_kernel' in ld_mk and 'lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a' in ld_mk

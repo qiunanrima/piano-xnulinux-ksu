@@ -1,4 +1,4 @@
-name: DroidVM k27 full compile (no upload)
+name: DroidVM k27 native full compile (no upload)
 on:
   push:
     branches: ['ci/droidvm-k27-runner']
@@ -45,7 +45,6 @@ jobs:
               return "$rc"
             fi
           }
-          docker info --format '{{.ServerVersion}}'
           git init -q "$work/src"
           git -C "$work/src" fetch -q --depth=1 https://github.com/Droid-VM/macOS-DroidVM.git 524d27bf57ae92375aa39e3a81e11727c08973ff
           git -C "$work/src" checkout -q --detach FETCH_HEAD
@@ -58,7 +57,61 @@ jobs:
           export PATH="/usr/lib/llvm-21/bin:$PATH"
           mapfile -t pydeps < <(python3 -c 'import json; print("\n".join(json.load(open("configs/env.lock.json"))["host"]["python"]["pip"]))')
           stage python python3 -m pip install -q "${pydeps[@]}"
-          stage toolchain python3 scripts/setup-env.py toolchain
+          stage sdk python3 scripts/setup-env.py sdks
+          mapfile -t native_paths < <(python3 -c 'import json; d=json.load(open("configs/env.lock.json")); print(d["toolchain"]["sdk"]); print(d["toolchain"]["linux"]); print(d["host"]["llvm"]["bin"])')
+          sdk="$PWD/${native_paths[0]}"
+          linux="$PWD/${native_paths[1]}"
+          llvm="${native_paths[2]}"
+          stage tool_sources python3 compat/xnu-linux/scripts/setup-linux.py fetch --sources "$PWD/toolchains/linux-sources"
+          stage native_linker python3 compat/xnu-linux/scripts/setup-linux.py build --sources "$PWD/toolchains/linux-sources" --sdk "$sdk" --output "$linux" --llvm-bin "$llvm" --jobs "$(nproc)"
+          python3 - "$linux" "$sdk" <<'PY'
+          import hashlib,json,sys
+          from pathlib import Path
+          linux,sdk=map(Path,sys.argv[1:])
+          lock=json.loads(Path('configs/env.lock.json').read_text())
+          sdk_bytes=(sdk/'SDKSettings.json').read_bytes()
+          bin26=linux/'bin26'
+          bin26.mkdir(exist_ok=True)
+          cfg=json.loads((linux/'bin/linux-toolchain.json').read_text())
+          cfg.update(lock['toolchain']['bin26'],sdk=str(sdk),sdk_version=json.loads(sdk_bytes)['Version'],sdk_settings_sha256=hashlib.sha256(sdk_bytes).hexdigest())
+          assert cfg['native_compile'] is True and 'appleclang' not in cfg
+          for name in ('xcrun','target-clang','target-clang++','target-iig','plutil','ditto'):
+              link=bin26/name
+              if not link.is_symlink():
+                  link.symlink_to(Path('compat/xnu-linux/linux/darwin-tool.py').resolve())
+          (bin26/'linux-toolchain.json').write_text(json.dumps(cfg,indent=2)+'\n')
+          PY
+          stage apple_static_archive python3 - "$linux" "$work" <<'PY'
+          import hashlib,json,lzma,struct,subprocess,sys
+          from pathlib import Path
+          linux,work=map(Path,sys.argv[1:])
+          m=json.loads(Path('compat/xnu-linux/linux/appleclang-sources.json').read_text())['apple']
+          pkg=work/'CLTools.pkg'
+          subprocess.run(['curl','-fLsS','--proto','=https','--proto-redir','=https','--retry','2','--max-time','300','--max-filesize',str(m['size']),m['url'],'-o',str(pkg)],check=True)
+          assert pkg.stat().st_size == m['size']
+          with pkg.open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest() == m['sha256'], 'CLTools digest mismatch'
+          suffix='Library/Developer/CommandLineTools/usr/lib/clang/15.0.0/lib/darwin/libclang_rt.cc_kext_ios.a'
+          target=linux/'appleclang/apple-tools'/suffix
+          target.parent.mkdir(parents=True,exist_ok=True)
+          with pkg.open('rb') as f, target.open('wb') as out:
+              f.seek(m['payload_offset'])
+              assert f.read(4)==b'pbzx'
+              flags,=struct.unpack('>Q',f.read(8))
+              with subprocess.Popen(['cpio','-i','--to-stdout','--quiet',suffix,'./'+suffix],stdin=subprocess.PIPE,stdout=out) as cpio:
+                  while flags & 0x1000000:
+                      flags,n=struct.unpack('>QQ',f.read(16))
+                      assert n <= m['payload_offset'] + m['payload_length'] - f.tell()
+                      data=f.read(n)
+                      assert len(data)==n
+                      cpio.stdin.write(lzma.decompress(data) if data.startswith(b'\xfd7zXZ\x00') else data)
+                  cpio.stdin.close()
+                  assert cpio.wait()==0
+              assert f.tell()==m['payload_offset']+m['payload_length']
+          with target.open('rb') as f:
+              assert hashlib.file_digest(f,'sha256').hexdigest()=='1260c6dccc23da20a68fcd3991f74e968e00063837900b1b5bb30a0092ad1406', 'static archive digest mismatch'
+          pkg.unlink()
+          PY
           stage xnu_environment python3 scripts/setup-env.py x12377
           stage board_sources python3 scripts/setup-env.py sources --part kernel
           stage xnu_kernel python3 scripts/product.py kernel

@@ -28,6 +28,15 @@ jobs:
             xcrun --sdk iphoneos clang -target arm64e-apple-ios26.0 -isysroot "$SDKROOT" -mkernel -x c -c -o "$RUNNER_TEMP/piano-sdk-probe.o" -
           file "$RUNNER_TEMP/piano-sdk-probe.o"
           echo 'SDK_COMPILE=passed'
+      - name: Check exact 25F84 public mirror (HTTP metadata only)
+        shell: bash
+        env:
+          KDK_MIRROR_URL: https://github.com/dortania/KdkSupportPkg/releases/download/25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg
+        run: |
+          set -euo pipefail
+          http_status="$(curl --head --location --fail --silent --show-error --max-time 30 --proto '=https' --proto-redir '=https' --output /dev/null --write-out '%{http_code}' "$KDK_MIRROR_URL")"
+          echo "KDK_MIRROR_HEAD_HTTP=$http_status"
+          test "$http_status" = 200
       - name: Check exact KDK without downloading or publishing it
         shell: bash
         run: |

@@ -717,6 +717,35 @@ jobs:
           fix(pr,'(elapsed_time - tp->t_ccstate->cubic_K)','((float)elapsed_time - tp->t_ccstate->cubic_K)')
           print('XNU scalar conversions: 8 integer cookies, 9 arithmetic sites')
 
+          # Repair errors already observed in the real BCM2837 build. Preserve all data paths.
+          arm_model='osfmk/arm/model_dep.c'
+          fix(arm_model,'(ppnum_t)NULL','(ppnum_t)0',3)
+          # gPanicBase is vm_offset_t and gPanicSize is unsigned int. Compute the byte offset
+          # as an integer, *including* the possible one-past end before the existing CRC clamp.
+          fix(arm_model,'(unsigned int)(debug_buf_ptr - gPanicBase)','(unsigned int)((uintptr_t)debug_buf_ptr - gPanicBase)',2)
+          assert 'unsigned int gPanicSize;' in (apple/'pexpert/arm/pe_init.c').read_text()
+          assert '*size = *size > panic_text_len ? panic_text_len : *size;' in (apple/'pexpert/arm/pe_init.c').read_text()
+          # Logs only: convert addresses to XNU hash tokens before formatting their 32-bit tag.
+          for path in ('bsd/net/necp.c','bsd/net/trie_utility.c'):
+              fix(path,'#include <net/trie_utility.h>','#include <net/trie_utility.h>\n#include <mach/vm_param.h>\n#include <vm/vm_kern.h>')
+          fix('bsd/net/necp.c','(unsigned int)packet,','(unsigned int)VM_KERNEL_ADDRHASH(packet),',2)
+          for field in ('memory','nodes','child_maps','bytes'):
+              p='new_trie->'+field
+              fix('bsd/net/trie_utility.c','(unsigned int)'+p+',','(unsigned int)VM_KERNEL_ADDRHASH('+p+'),')
+          # Keep address arithmetic in the user-address domain; guard the whole 32-bit frame
+          # before narrowing a field offset. Reuse the standard unlocked delivery-failure path.
+          us='bsd/dev/arm/unix_signal.c'
+          call='\t\tsendsig_fill_uctx32(&user_frame.uf32.uctx,'
+          fix(us,call,'\t\tif (sp > (user_addr_t)__UINT32_MAX__ - (sizeof(user_frame.uf32) - 1)) {\n\t\t\tgoto bad;\n\t\t}\n'+call)
+          for field in ('mctx','sinfo'):
+              fix(us,'(user32_addr_t)&((struct user_sigframe32*)sp)->'+field,
+                  '(user32_addr_t)(sp + __builtin_offsetof(struct user_sigframe32, '+field+'))')
+          assert '(void *)(lvl), HW_PERFLEVEL_PHYSICALCPU, sysctl_hw_generic' in (apple/'bsd/kern/kern_mib.c').read_text()
+          fix('bsd/kern/kern_mib.c','int perflevel = (int)arg1;','int perflevel = (int)(uintptr_t)arg1;')
+          assert 'static float cubic_beta' in (apple/pr).read_text()
+          fix(pr,'win = (uint32_t)(win * cubic_beta);','win = (uint32_t)((float)win * cubic_beta);')
+          print('XNU diagnostics, scalar, and user-frame conversions checked')
+
           # DVM's documented Xcode naming/style options only. All other warnings stay fatal.
           style='reserved-identifier pre-c11-compat missing-designated-field-initializers suggest-override unnecessary-virtual-specifier suggest-destructor-override ms-bitfield-padding'.split()
           assert all('-Wno-'+k in board_recipe for k in style)

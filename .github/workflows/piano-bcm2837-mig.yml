@@ -660,6 +660,40 @@ jobs:
           run(['git','apply','--include='+cpu_hdr,'-'],input=p1,cwd=apple)
           assert sha((apple/cpu_hdr).read_bytes())=='a054c9f9439d4d038a1dd5bb8e2bd06f9754cc19a9c61cb474c89983a8b04c27'
           print('BCM2837 MPIDR header dependency',sha((apple/cpu_hdr).read_bytes()))
+
+          # The mixed ARM64 macOS/Jetsam configuration needs the two public portability fixes.
+          p3=next(p for n,p in patches.items() if n.endswith('/0003-macOS-target-fixes-use-KDK-headers-instead-of-stubs.patch'))
+          assert '-DCONFIG_JETSAM' in args and b'ARM64_LARGE_MEMORY = 0' in mdef
+          files=['osfmk/vm/vm_compressor.c','osfmk/vm/vm_compressor_backing_store.c']
+          run(['git','apply',*['--include='+f for f in files],'-'],input=p3,cwd=apple)
+          def fix(file,old,new,count=1):
+              p=apple/file
+              s=p.read_text()
+              assert s.count(old)==count,(file,old)
+              p.write_text(s.replace(old,new))
+          # Upstream declares the local after two possible forward gotos. Hoist it, preserving the
+          # Apple ARM64 branch and the actual runtime thrashing test on other platforms.
+          prefix='compressor_needs_to_swap()\n{\n\tbool should_swap = false;\n'
+          init='\tbool compressor_is_thrashing = false; /* port: still read after the label below */\n'
+          fix(files[0],init,'')
+          fix(files[0],prefix,prefix+'#if XNU_TARGET_OS_OSX && __arm64__ && CONFIG_JETSAM\n'+init+'#endif\n')
+          a=(apple/files[0]).read_text().split(prefix)[1].split('check_if_low_space:')[0]
+          assert a.index(init)<a.index('goto ') and a.count('goto check_if_low_space;')==2
+          assert 'bool compressor_is_thrashing = vm_compressor_is_thrashing();' in a
+          b=(apple/files[1]).read_text()
+          assert b.count('(4ULL * (1ULL << 30) / MAX_SWAP_FILE_SIZE)')==4
+          # Declare an existing function in its private header. Its implementation does not change.
+          proto='extern void pmap_cpu_data_init_internal(unsigned int);'
+          fix('osfmk/arm/pmap/pmap_data.h',proto,proto+'\nextern void pmap_mark_page_for_cache_flush(pmap_paddr_t pa);')
+          assert '\nvoid\npmap_mark_page_for_cache_flush(pmap_paddr_t pa)' in (apple/'osfmk/arm/pmap/pmap_data.c').read_text()
+          # Compute offsets and test addresses at full width before any wire-format conversion.
+          pe='pexpert/arm/pe_init.c'
+          fix(pe,'(unsigned int)(location - gPanicBase) < gPanicSize','((uintptr_t)location - gPanicBase) < gPanicSize')
+          fix(pe,'(uint32_t)(uintptr_t)(location - gPanicBase)','(uint32_t)((uintptr_t)location - gPanicBase)')
+          fix('osfmk/kern/ext_paniclog.c','(uint32_t)(debug_buf_ptr - gPanicBase)','((uintptr_t)debug_buf_ptr - gPanicBase)')
+          fix('osfmk/kperf/callstack.c','(uint32_t)fp','(uintptr_t)fp',5)
+          print('XNU VM and prototype input',*[sha((apple/f).read_bytes()) for f in files],sha((apple/pe).read_bytes()))
+
           # DVM's documented Xcode naming/style options only. All other warnings stay fatal.
           style='reserved-identifier pre-c11-compat missing-designated-field-initializers suggest-override unnecessary-virtual-specifier suggest-destructor-override ms-bitfield-padding'.split()
           assert all('-Wno-'+k in board_recipe for k in style)

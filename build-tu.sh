@@ -54,10 +54,10 @@ set -e
 echo "CONFIG_GENERATOR_EXIT=$generator_status"
 clang-18 --version
 set +e
-clang-18 --target=arm64e-apple-ios17.0 -std=gnu11 -ffreestanding \
+clang-18 --target=arm64e-apple-ios17.0 -std=gnu11 -ffreestanding -nostdlibinc \
   -DKERNEL -DKERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DMACH_KERNEL_PRIVATE -DPRIVATE \
   -DDEVELOPMENT=1 -DDEBUG=0 -DVMAPPLE \
-  -I"$out" -I"$src" -I"$src/osfmk" -I"$src/bsd" -I"$src/pexpert" \
+  -I"$out" -I"$src/osfmk/libsa" -I"$src" -I"$src/osfmk" -I"$src/bsd" -I"$src/pexpert" \
   -I"$src/libkern" -I"$src/iokit" -I"$src/EXTERNAL_HEADERS" \
   -c "$src/osfmk/arm64/arm_vm_init.c" -o "$work/arm_vm_init.o"
 compile_status=$?

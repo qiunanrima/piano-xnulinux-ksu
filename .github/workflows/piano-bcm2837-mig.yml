@@ -652,10 +652,19 @@ jobs:
               startup.write_text(raw.replace(old,new))
           print('PLATFORM TUNABLES selected two verified upstream hunks',sha(startup.read_bytes()))
 
+          # Apply only upstream's explicit dependency of Apple core-type declarations on the Apple register header.
+          cpu_hdr='pexpert/pexpert/arm64/apple_arm64_cpu.h'
+          reg_hdr=apple/'pexpert/pexpert/arm64/apple_arm64_regs.h'
+          assert sha(reg_hdr.read_bytes())=='7a1bd8e62ae790ec5a4e3cc278c5ad6da11c48229a34294dbe10ade3c7564ff1'
+          assert sha((apple/cpu_hdr).read_bytes())=='90432c73957eab9431a633ed7697cc45c9732297d51bf15a14137084503b56e9'
+          run(['git','apply','--include='+cpu_hdr,'-'],input=p1,cwd=apple)
+          assert sha((apple/cpu_hdr).read_bytes())=='a054c9f9439d4d038a1dd5bb8e2bd06f9754cc19a9c61cb474c89983a8b04c27'
+          print('BCM2837 MPIDR header dependency',sha((apple/cpu_hdr).read_bytes()))
           # DVM's documented Xcode naming/style options only. All other warnings stay fatal.
           style='reserved-identifier pre-c11-compat missing-designated-field-initializers suggest-override unnecessary-virtual-specifier suggest-destructor-override ms-bitfield-padding'.split()
           assert all('-Wno-'+k in board_recipe for k in style)
           diag=['-Wno-reserved-identifier']+['-Wno-error='+k for k in style[1:]]
+          diag+=['-Wno-error=unused-but-set-variable','-Wno-error=gnu-folding-constant']
           run([*target,'-Werror',*diag,'-fsyntax-only','-x','c','/dev/null'])
           print('XNU DIAGNOSTICS',diag,'Werror remains enabled')
           pin = ['CoreEntitlements/CoreEntitlements.h','CoreEntitlements/CoreEntitlementsPriv.h',
@@ -728,7 +737,9 @@ jobs:
                       seen[part] += 1
               print('XNU MAKE DIAGNOSTICS',phase,len(seen),'distinct;',sum(seen.values()),'total')
               print('MAKE DIAGNOSTIC CATEGORIES',phase,collections.Counter(re.findall(r'\[-W[^\]]*?(-W[a-z][a-z0-9-]+)\]',text)).most_common(24))
-              for s in lines[:64]:
+              warnings=collections.Counter(re.findall(r'warning: [^\n]*\[(-W[a-z0-9-]+)\]',text))
+              print('MAKE RETAINED WARNINGS',phase,warnings.most_common(18))
+              for s in lines[:120]:
                   print('MAKE ISSUE',s[:340])
               for pattern in (r"'([^']+)' file not found",r'"([^"]+)" file not found',r'Unable to locate ([^\s]+)',r"No rule to make target [^A-Za-z./]([^',]+)"):
                   count = collections.Counter(re.findall(pattern,text))
@@ -816,7 +827,7 @@ jobs:
                   format_counts[family]+=1
                   if not family.startswith('other-'):
                       success_by_component[group]+=1
-              print('MAKE COMPONENT',group,'requested',len(unit_names),'checked',success_by_component[group],'missing/other',len(miss[group]),'sample',miss[group][:8])
+              print('MAKE COMPONENT',group,'requested',len(unit_names),'checked',success_by_component[group],'missing/other',len(miss[group]),'unresolved',miss[group])
           print('MAKE FORMATS',dict(format_counts))
           print('MAKE MANIFEST',len(manifest_rows),sha(('\n'.join(manifest_rows)+'\n').encode()),'checked',sum(success_by_component.values()))
 

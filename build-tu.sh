@@ -42,9 +42,10 @@ configure() (
     "$setup/mkmakefile.c" "$setup/openp.c" "$setup/searchp.c" lexer.yy.c parser.c -o config
   export OBJROOT="$objroot" SRCROOT="$src" SOURCE="$src/osfmk/conf"
   cd "$out"
-  tcsh -f "$setup/doconf" -c -cpu arm64 -soc vmapple -platform iPhoneOS \
+  tcsh -f "$setup/doconf" -c -cpu arm64 -soc vmapple -platform MacOSX \
     -d "$out" -s "$src/osfmk/conf" -m "$src/config" DEVELOPMENT
   test -s "$out/mach_kdp.h"
+  test -s "$out/meta_features.h"
   echo 'Generated mach_kdp.h through upstream config; not a stand-in.'
 )
 set +e
@@ -52,13 +53,19 @@ configure 2>&1 | tee "$work/configure.log"
 generator_status="${PIPESTATUS[0]}"
 set -e
 echo "CONFIG_GENERATOR_EXIT=$generator_status"
-clang-18 --version
+clang-19 --version
+# Exact namespace export in Apple san/memory/Makefile.
+exports="$objroot/exported"
+mkdir -p "$exports/san"
+for name in kasan.h kasan-classic.h kasan-tbi.h ubsan_minimal.h memintrinsics.h; do
+  install -m 644 "$src/san/memory/$name" "$exports/san/$name"
+done
 set +e
-clang-18 --target=arm64e-apple-ios17.0 -std=gnu11 -ffreestanding -nostdlibinc \
+clang-19 --target=arm64e-apple-macosx15.0 -march=armv8.5a+sme2 -std=gnu11 -ffreestanding -nostdlibinc \
   -DKERNEL -DKERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DMACH_KERNEL_PRIVATE -DPRIVATE \
-  -DDEVELOPMENT=1 -DDEBUG=0 -DVMAPPLE \
+  -DDEVELOPMENT=1 -DDEBUG=0 -DARM64_BOARD_CONFIG_VMAPPLE -DXNU_PLATFORM_MacOSX -DMACH_KERNEL -include "$out/meta_features.h" \
   -I"$out" -I"$src" -I"$src/osfmk" -I"$src/bsd" -I"$src/pexpert" \
-  -I"$src/libkern" -I"$src/iokit" -I"$src/EXTERNAL_HEADERS" -I"$src/osfmk/libsa" \
+  -I"$src/libkern" -I"$src/iokit" -I"$src/EXTERNAL_HEADERS" -I"$src/osfmk/libsa" -I"$exports" \
   -c "$src/osfmk/arm64/arm_vm_init.c" -o "$work/arm_vm_init.o"
 compile_status=$?
 set -e
@@ -66,7 +73,7 @@ echo "CLANG_EXIT=$compile_status"
 test "$generator_status" = 0
 test "$compile_status" = 0
 test -s "$work/arm_vm_init.o"
-llvm-nm-18 "$work/arm_vm_init.o" | grep -E '_linux64_m2_boot_v1$'
+llvm-nm-19 "$work/arm_vm_init.o" | grep -E '_linux64_m2_boot_v1$'
 sha256sum "$work/arm_vm_init.o"
 echo 'Actual XNU DEVELOPMENT translation unit compiled; no full kernel, no boot result.'
 

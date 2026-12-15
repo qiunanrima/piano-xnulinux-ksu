@@ -17,7 +17,7 @@ jobs:
       - name: Install compiler and upstream configuration generator tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             clang-18 llvm-18 gcc bison flex tcsh unifdef
+          sudo apt-get install -y --no-install-recommends             clang-19 llvm-19 gcc bison flex tcsh unifdef
       - name: Compile actual candidate arm_vm_init.c with generated configuration
         run: bash build-tu.sh
 

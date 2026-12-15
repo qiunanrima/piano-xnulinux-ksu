@@ -694,6 +694,29 @@ jobs:
           fix('osfmk/kperf/callstack.c','(uint32_t)fp','(uintptr_t)fp',5)
           print('XNU VM and prototype input',*[sha((apple/f).read_bytes()) for f in files],sha((apple/pe).read_bytes()))
 
+          # These are exact integer cookies carried by void* slots, not memory addresses.
+          for path,ty,value,proof in [
+           ('osfmk/kern/thread_call.c','thread_call_flavor_t',' p1','(timer_call_param_t)flavor'),
+           ('osfmk/tests/test_thread_call.c','test_param','param0','(thread_call_param_t)TEST_ARG1'),
+           ('osfmk/tests/test_thread_call.c','test_param','param1','(thread_call_param_t)TEST_ARG2'),
+           ('bsd/kern/kern_sysctl.c','perfcontrol_callout_stat_t','arg1','(void *)PERFCONTROL_STAT_CYCLES'),
+           ('bsd/kern/kern_sysctl.c','int','arg1','(void *) THRESHOLD'),
+           ('osfmk/kperf/kperfbsd.c','enum kperf_request','arg1','(void *)REQ_TIMER_COUNT'),
+           ('osfmk/kperf/kperfbsd.c','enum kptimer_period_limit','arg1','(void *)REQ_LIM_PERIOD_NS'),
+           ('bsd/netinet6/frag6.c','int','m->m_pkthdr.pkt_hdr','frag6_save_context(struct mbuf *m, uintptr_t val)')]:
+              assert proof in (apple/path).read_text()
+              fix(path,'('+ty+')'+value,'('+ty+')(uintptr_t)'+value.strip())
+          # Spell existing C/C++ arithmetic conversions in the precision already used by each expression.
+          fix('libkern/c++/OSNumber.cpp','fpValue += inValue;','fpValue += (double)inValue;')
+          cq='bsd/net/classq/classq_fq_codel.c'
+          fix(cq,'(inv_sqrt * interval)','(inv_sqrt * (float)interval)')
+          fix(cq,'fast_inv_sqrt(status->count)','fast_inv_sqrt((float)status->count)',3)
+          pr='bsd/netinet/tcp_prague.c'
+          for old in ('cubic_c_factor / tp->t_maxseg','cubic_c_factor * tp->t_maxseg','tp->t_maxseg * alpha_aimd'):
+              fix(pr,old,old.replace('tp->t_maxseg','(float)tp->t_maxseg'))
+          fix(pr,'(elapsed_time - tp->t_ccstate->cubic_K)','((float)elapsed_time - tp->t_ccstate->cubic_K)')
+          print('XNU scalar conversions: 8 integer cookies, 9 arithmetic sites')
+
           # DVM's documented Xcode naming/style options only. All other warnings stay fatal.
           style='reserved-identifier pre-c11-compat missing-designated-field-initializers suggest-override unnecessary-virtual-specifier suggest-destructor-override ms-bitfield-padding'.split()
           assert all('-Wno-'+k in board_recipe for k in style)

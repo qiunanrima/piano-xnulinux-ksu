@@ -11,7 +11,7 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
-      - name: Build BCM2837 PExpert, Firehose, IOKit and native board driver archives
+      - name: Build Apple XNU DEVELOPMENT ARM64 BCM2837 with verified public archives
         shell: bash
         run: |
           set -euo pipefail
@@ -25,7 +25,7 @@ jobs:
           export PATH="$(dirname "$(xcrun --find unifdef)"):$PATH"
           cd "$(mktemp -d "$RUNNER_TEMP/bcm-mig.XXXXXXXX")"
           python3 -IBu - <<'PY'
-          """One compile-only target group. No checkout, token, third-party SDK, or uploaded artifacts."""
+          """Full checked public XNU source plus required board archives. No checkout, token, third-party SDK, or uploaded artifacts."""
           from pathlib import Path
           import concurrent.futures as cf
           import json, hashlib, io, os, re, shlex, struct, subprocess as sp, sys, tarfile
@@ -61,16 +61,13 @@ jobs:
                       path.parent.mkdir(parents=True, exist_ok=True)
                       with path.open('xb') as f:
                           f.write(t.extractfile(m).read())
+                      if m.mode & 0o111:
+                          path.chmod(0o755)
 
           with fetch('apple-oss-distributions/xnu', 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f',
                      '577f4a220304296332e28c802779e7b5e6a27a46812315aacf61c0269a03e12a') as t:
-              extract(t, apple, lambda k: k.endswith(('.h','.defs','.inc')) or
-                      k.startswith(('config/','SETUP/config/','osfmk/conf/','bsd/conf/','libkern/conf/','pexpert/conf/','iokit/conf/')) or
-                      (k.startswith(('pexpert/arm/','pexpert/gen/')) and k.endswith('.c')) or
-                      k in ('iokit/Kernel/IOPlatformExpert.cpp','iokit/Kernel/IOCPU.cpp','iokit/Kernel/IODeviceTreeSupport.cpp') or
-                      k in ('bsd/kern/subr_log.c','libkern/os/log.c','libkern/os/log_encode.c','libkern/os/log_mem.c',
-                            'libkern/os/log_queue.c','makedefs/MakeInc.def') or
-                      k in ('tools/vm_sanitize_enforcement.py','osfmk/mach/Makefile','osfmk/device/Makefile'))
+              extract(t, apple, lambda k: True)
+          assert len([p for p in apple.rglob('*') if p.is_file()]) == 6113
 
           # Recover the upstream board archive sources and the DriverKit header set used by the same target.
           def prepare_board(t):
@@ -505,4 +502,144 @@ jobs:
           print('BOARD PARTIAL LINK:',len(inputs)+len(pe_order)+len(io_inputs),'kernel objects + libfirehose_kernel.a + libArmCpu.a + libArmDTPlatform.a; bytes',len(data),'sha256',sha(data))
           print('Verified board class exports',len(driver_classes),'unresolved external symbols',len(remaining))
           print('No complete kernel, KDK binary support library or guest boot claimed.')
+
+          # Prepare the official Apple AvailabilityVersions tool without modifying Xcode.
+          av = base/'availability-input'
+          sdk_add = base/'availability-library'
+          avfile = sdk_add/'usr/local/libexec/availability.pl'
+          avfile.parent.mkdir(parents=True)
+          with fetch('apple-oss-distributions/AvailabilityVersions','149b1777f3e8c2133042d8e188f72e3adf6a7110',
+                     'e903feb1c82e5ba24db19d43ecd75591d73eaa22855148b18a239749dceef156') as t:
+              extract(t,av,lambda k:k in ('availability','availability.dsl','CMakeLists.txt'))
+          cm = (av/'CMakeLists.txt').read_text()
+          assert '--av_version \x24{AV_VERSION} --preprocess \x24{SRCROOT}/availability \x24{OBJROOT}/availability' in cm
+          assert 'RENAME availability.pl' in cm
+          run([av/'availability','--av_version','AvailabilityVersions-157.2','--preprocess',av/'availability',avfile],cwd=av)
+          avfile.chmod(0o755)
+          for plat in ('ios','macosx'):
+              versions = run([avfile,'--'+plat],capture_output=True,text=True).stdout.split()
+              assert versions,plat
+              print('AVAILABILITY',plat,len(versions),versions[-1],sha(avfile.read_bytes()))
+          alias = apple/'bsd/sys/make_symbol_aliasing.sh'
+          assert sha(alias.read_bytes()) == '2c86352519ca29e3f6ea869309dfe49cb0d7e106601df78a6bc2959678dac8c9'
+          # This adapter changes only the location of the installed tool, not the headers or their generator.
+          adapter = base/'apple-symbol-aliasing.sh'
+          adapter.write_text('#!/bin/bash\nset -eu\ntest "$#" -eq 2\nexec '+shlex.quote(str(alias))+' '+shlex.quote(str(sdk_add))+' "$2"\n')
+          adapter.chmod(0o755)
+          probe_av = av/'_symbol_aliasing.h'
+          run([adapter,'ignored',probe_av])
+          assert probe_av.stat().st_size > 1024 and '#define' in probe_av.read_text()
+          print('SYMBOL ALIASING verified',probe_av.stat().st_size,sha(probe_av.read_bytes()))
+
+          # Use the Apple make system from this point onward; don't pre-populate its object directory.
+          import collections
+          full = base/'full'
+          objroot = full/'obj'
+          for sub in ('obj','sym','dst'):
+              (full/sub).mkdir(parents=True)
+          mdef = (apple/'makedefs/MakeInc.def').read_bytes()
+          assert sha(mdef)=='36f6f4ed246da4d26bb4ffb6935de6160a276561c87a7cb8e19aaacc494eb29f'
+          assert sha((apple/'makedefs/MakeInc.kernel').read_bytes())=='ec17f3f22d8c5393a5f8a9b410606175644f4addfb6bb51268c210206cc71a83'
+          assert sha((apple/'Makefile').read_bytes())=='2f7ead3434aca1a2786e78ac226d8efbf93ae38d4a388e14406b20485bdf7207'
+          # Only append BCM2837 to Apple's supported machine list and select the public board define.
+          # Use the first two board-selection hunks; do not remove the Apple KDK or integrity checks.
+          reg = re.search(rb'^SUPPORTED_ARM64_MACHINE_CONFIGS = (T6000 [A-Z0-9 ]+VMAPPLE)$',mdef,re.M).group(1).decode()
+          p1 = next(p for n,p in patches.items() if n.endswith('/0001-their-21-patches.patch'))
+          assert ('+SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 '+reg+'\n').encode() in p1
+          assert b'+MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837\n' in p1
+          assert b'-Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a' in mdef
+          assert b'LD_KERNEL_LIBS\t   = -lcc_kext' in mdef
+          assert b'LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel' in mdef
+          pin = ['CoreEntitlements/CoreEntitlements.h','CoreEntitlements/CoreEntitlementsPriv.h',
+                 'CoreEntitlements/V2/API.h','CoreEntitlements/V2/Kernel.h','CodeSignature/Entitlements.h',
+                 'TrustCache/API.h','TrustedExecutionMonitor/API.h','img4/firmware.h','img4/nonce.h',
+                 'libBCM2837.os.DEVELOPMENT.a']
+          roots = {'XNU':apple/'EXTERNAL_HEADERS','iPhoneOS':Path(os.environ['TARGET_SDK']),'MacOSX':Path(os.environ['HOST_SDK'])}
+          hits = collections.defaultdict(list)
+          for origin,d in roots.items():
+              for current,folders,fs in os.walk(d):
+                  for f in fs:
+                      path = Path(current)/f
+                      for h in pin:
+                          if str(path).endswith('/'+h):
+                              hits[h].append(origin+':'+str(path.relative_to(d)))
+          for h in pin:
+              print('SDK INVENTORY',h,sorted(hits[h]) or ['not in the inspected public sources/SDK trees'])
+          assert not os.environ.get('KDKROOT')
+          print('KDKROOT not supplied. No external SDK, KDK or replacement KernelSupport binary injected.')
+          # Keep the original Apple kernel search paths and Firehose dependency. Add the three verified external archives.
+          archives = '-L'+str(dest)+' $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel '+ ' '.join(
+              '-Wl,-force_load,'+str(dest/f) for f in ['libArmDTPlatform.a','libArmCpu.a'])
+          params = [
+              'SDKROOT=iphoneos','ARCH_CONFIGS=ARM64','MACHINE_CONFIGS=BCM2837','KERNEL_CONFIGS=DEVELOPMENT',
+              'SUPPORTED_ARM64_MACHINE_CONFIGS=BCM2837 '+reg,'MACHINE_FLAGS_ARM64_BCM2837=-DARM64_BOARD_CONFIG_BCM2837',
+              'ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e','RC_DARWIN_KERNEL_VERSION=25.5.0','RC_ProjectSourceVersion=12377.121.6',
+              'DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX',
+              'DEPLOYMENT_LINKER_FLAGS=-Wl,-ios_version_min,26.0',
+              'CFLAGS_EXTRA=-I'+str(base/'kernel-exports')+' -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1',
+              'LD_KERNEL_ARCHIVES='+archives,'MAKE_SYMBOL_ALIASING='+str(adapter),
+              'MIGCOM='+str(mig),'MAKEJOBS=-j4','OBJROOT='+str(objroot),'SYMROOT='+str(full/'sym'),'DSTROOT='+str(full/'dst')]
+          print('XNU MAKE FLAGS',shlex.join(params))
+          def buildphase(phase):
+              log = full/(phase+'.log')
+              print('XNU MAKE START',phase,flush=True)
+              with log.open('wb') as f:
+                  p = sp.run(['/usr/bin/make','-C',str(apple),'-k',phase,*params],stdout=f,stderr=sp.STDOUT)
+              text = log.read_text(errors='replace')
+              out = text.splitlines()
+              print('XNU MAKE DONE',phase,'exit',p.returncode,'log lines',len(out),'sha256',sha(log.read_bytes()))
+              sig = re.compile(r'(?i)(?:\berror:|missing |not found|not installed|no rule to make|No such file|error [1-9]|cannot |unable to|failed to |command not found|unknown argument|undefined symbols|permission denied|no such module|not executable|[.][a-z]+:\d+: \*\*\*)')
+              seen = collections.Counter()
+              lines = []
+              for s in out:
+                  if sig.search(s) and '*** [' not in s and 'not remade' not in s:
+                      part = s.split('error:',1)[-1].strip()
+                      if part not in seen:
+                          lines.append(s)
+                      seen[part] += 1
+              print('XNU MAKE DIAGNOSTICS',phase,len(seen),'distinct;',sum(seen.values()),'total')
+              for s in lines[:42]:
+                  print('MAKE ISSUE',s[:340])
+              for pattern in (r"'([^']+)' file not found",r'"([^"]+)" file not found',r'Unable to locate ([^\s]+)',r"No rule to make target [^A-Za-z./]([^',]+)"):
+                  count = collections.Counter(re.findall(pattern,text))
+                  for h,n in count.most_common(24):
+                      print('MISSING INPUT',phase,n,h[:210])
+              for s in out[-10:]:
+                  print('MAKE TAIL',s[:290])
+              return p.returncode
+
+          status = {phase:buildphase(phase) for phase in ('setup','exporthdrs','build')}
+          print('XNU PHASE CODES',status)
+          hdrs = [p for p in (objroot/'EXPORT_HDRS').rglob('*') if p.is_file()]
+          print('XNU EXPORTED HEADERS',len(hdrs))
+          builddir = objroot/'DEVELOPMENT_ARM64_BCM2837'
+          for f in ('_symbol_aliasing.h','_posix_availability.h','xnuVersion','config','mach_assert.h','meta_features.h','Makefile'):
+              chosen = [p for p in objroot.rglob(f) if p.is_file()]
+              if chosen:
+                  print('MAKE GENERATED',f,len(chosen),str(chosen[0].relative_to(objroot)),sha(chosen[0].read_bytes()))
+          macho = collections.Counter()
+          other = collections.Counter()
+          for p in builddir.rglob('*'):
+              if p.suffix not in ('.o','.po','.cpo','.bpo') or not p.is_file():
+                  continue
+              with p.open('rb') as f:
+                  lead = f.read(16)
+              k = p.relative_to(builddir).parts[0]
+              if len(lead)==16 and struct.unpack_from('<4I',lead)==(0xfeedfacf,0x100000c,0xc0000002,1):
+                  macho[k]+=1
+              else:
+                  other[(k,lead[:4].hex())]+=1
+          print('MAKE ARM64E KERNEL OBJECTS',sum(macho.values()),dict(macho))
+          print('MAKE OTHER OBJECT FORMATS',dict(other))
+          for p in objroot.rglob('*.filelist'):
+              if p.name in ('link.filelist','iokit.filelist','pexpert.filelist','osfmk.filelist','bsd.filelist'):
+                  print('MAKE FILELIST',str(p.relative_to(objroot)),len(p.read_bytes().splitlines()))
+          kernel = builddir/'mach.development.bcm2837.unstripped.noctf'
+          print('XNU FINAL TARGET',kernel.name,'exists',kernel.is_file())
+          if any(status.values()):
+              raise SystemExit('Apple XNU make did not pass. The verified public archives are not a kernel.')
+          assert kernel.is_file()
+          data = kernel.read_bytes()
+          assert struct.unpack_from('<4I',data)==(0xfeedfacf,0x100000c,0xc0000002,2)
+          print('XNU MACH EXECUTABLE',len(data),sha(data),'not boot-tested')
           PY

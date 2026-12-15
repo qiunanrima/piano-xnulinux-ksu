@@ -11,7 +11,7 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
-      - name: Build BCM2837 PExpert, logging consumers, kernel Firehose and MIG objects
+      - name: Build BCM2837 PExpert, Firehose, IOKit and native board driver archives
         shell: bash
         run: |
           set -euo pipefail
@@ -28,7 +28,7 @@ jobs:
           """One compile-only target group. No checkout, token, third-party SDK, or uploaded artifacts."""
           from pathlib import Path
           import concurrent.futures as cf
-          import hashlib, io, os, re, shlex, struct, subprocess as sp, sys, tarfile
+          import json, hashlib, io, os, re, shlex, struct, subprocess as sp, sys, tarfile
 
           assert sys.flags.optimize == 0
           base = Path.cwd()
@@ -65,14 +65,60 @@ jobs:
           with fetch('apple-oss-distributions/xnu', 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f',
                      '577f4a220304296332e28c802779e7b5e6a27a46812315aacf61c0269a03e12a') as t:
               extract(t, apple, lambda k: k.endswith(('.h','.defs','.inc')) or
-                      k.startswith(('config/','SETUP/config/','osfmk/conf/','bsd/conf/','libkern/conf/','pexpert/conf/')) or
+                      k.startswith(('config/','SETUP/config/','osfmk/conf/','bsd/conf/','libkern/conf/','pexpert/conf/','iokit/conf/')) or
                       (k.startswith(('pexpert/arm/','pexpert/gen/')) and k.endswith('.c')) or
+                      k in ('iokit/Kernel/IOPlatformExpert.cpp','iokit/Kernel/IOCPU.cpp','iokit/Kernel/IODeviceTreeSupport.cpp') or
                       k in ('bsd/kern/subr_log.c','libkern/os/log.c','libkern/os/log_encode.c','libkern/os/log_mem.c',
                             'libkern/os/log_queue.c','makedefs/MakeInc.def') or
                       k in ('tools/vm_sanitize_enforcement.py','osfmk/mach/Makefile','osfmk/device/Makefile'))
+
+          # Recover the upstream board archive sources and the DriverKit header set used by the same target.
+          def prepare_board(t):
+              lock = {}
+              header_count = 0
+              patches_driver = {}
+              for m in t:
+                  if not m.isfile():
+                      continue
+                  k = m.name.split('/',1)[1]
+                  if k == 'configs/env.lock.json':
+                      lock = json.loads(t.extractfile(m).read())['git']
+                  if k.startswith('patches/drivers/Arm') and k.endswith('.patch'):
+                      patches_driver[Path(k).stem] = t.extractfile(m).read()
+                  if re.fullmatch(r'k27/iig/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/DriverKit/[A-Za-z0-9_]+\.h',k):
+                      p = base/'iig/DriverKit'/Path(k).name
+                      p.parent.mkdir(parents=True,exist_ok=True)
+                      with p.open('xb') as f:
+                          f.write(t.extractfile(m).read())
+                      header_count += 1
+              print('DroidVM pinned IIG headers, not locally regenerated:',header_count)
+              assert header_count == 18
+              plan = {
+                  'ArmCpu':('1951cc8444b340d7d8879e9418220cf29eb711d7','aa1626fe6d7526b566c9d31c65541c12985bbaaa4bb5e3b9f3b1279270706b15',
+                            'arm64-assembly 12377-boot-interrupt idle-wfi park-wfi-latency spi-controller msi-affinity spi-attach-startup'),
+                  'ArmDTPlatform':('0d544705c2e89725caabc0542bb96bc8febd8c70','22ea7c3b1f8ddb3e0b296285ede07978bd24bae592b64ec50414698b248eaf61',
+                                   'pl030-rtc power-hierarchy')
+              }
+              for name,(ref,digest,series) in plan.items():
+                  repo = 'UniXNU/'+name
+                  assert lock[name]['commit']==ref and lock[name]['url']=='https://github.com/'+repo+'.git'
+                  dst = base/'drivers'/name
+                  with fetch(repo,ref,digest) as src:
+                      extract(src,dst,lambda k:k==name+'.cpp')
+                  for suffix in series.split():
+                      patch = patches_driver[name+'-'+suffix]
+                      assert patch.startswith(('--- a/'+name+'.cpp\n+++ b/'+name+'.cpp\n').encode())
+                      run(['git','apply','--include='+name+'.cpp','-'],cwd=dst,input=patch)
+                  patched = sha((dst/(name+'.cpp')).read_bytes())
+                  assert patched == {'ArmCpu':'bd2d49e8f7e5fac7edb3df8ea914986ca780f6535c26c94052dc0f75e6e86e01',
+                                     'ArmDTPlatform':'0bfda688d171e26f0d2272dcd69d23d40f2f979d6c8781ac82fc42c3622de639'}[name]
+                  print('BOARD INPUT',name,patched)
+
           with fetch('Droid-VM/macOS-DroidVM','524d27bf57ae92375aa39e3a81e11727c08973ff',
                      '7083ed950795b6b5db567a1650b20e2064e383efd5f3302950ef61cb9348badf') as t:
               patches = {m.name:t.extractfile(m).read() for m in t if m.isfile() and '/patches/xnu-12377/00' in m.name}
+
+              prepare_board(t)
 
           # Only target-selection and CPU headers; preserve the original XNU pointer authentication definitions.
           expected = {
@@ -352,4 +398,111 @@ jobs:
           print('PARTIAL LINK:',len(inputs)+len(pe_order),'kernel objects + libfirehose_kernel.a; bytes',len(data),'sha256',sha(data))
           print('Unresolved Firehose imports:',len(left),'remaining global imports:',len(unresolved))
           print('Verified relocatable partial link only. No KDK board library, complete kernel or guest boot claimed.')
+
+          # Generate every user-side declaration installed by Apple's osfmk/mach/Makefile, including headers consumed by IOKit.
+          for var, server in [('MIG_UUHDRS',False),('MIG_USHDRS',True)]:
+              part = mk.split(var+' =',1)[1].split('\n\n',1)[0]
+              decls = re.findall(r'([a-zA-Z0-9_]+)\.h\b',part)
+              assert len(decls)==len(set(decls))
+              for decl in decls:
+                  name = decl[:-7] if server else decl
+                  f = 'install/mach/'+decl+'.h'
+                  if not server and name in ('task','mach_vm','mach_port'):
+                      assert (base/f).is_file()
+                      continue
+                  assert not (base/f).exists()
+                  opts = ['-user','/dev/null','-server','/dev/null','-header','/dev/null' if server else f]
+                  if server:
+                      opts += ['-sheader',f]
+                  generate('mach/'+name+'.defs',[],opts,base)
+              print('Verified',var,len(decls),'installed headers')
+
+          # Derive the PExpert and logging source lists from the same Apple configuration program.
+          import json
+
+          for module in ('iokit',):
+              objdir = base/'obj'/module/'DEVELOPMENT'
+              objdir.mkdir(parents=True)
+              conf = apple/module/'conf'
+              env = dict(os.environ, OBJROOT=str(base/'obj'),SRCROOT=str(apple),SOURCE=str(conf))
+              run(['tcsh','-f',setup/'doconf','-verbose','-c','-cpu','arm64','-soc','bcm2837','-platform','iPhoneOS',
+                   '-d',objdir,'-s',conf,'-m',apple/'config','DEVELOPMENT'],cwd=objdir,env=env)
+              m = (objdir/'Makefile').read_text()
+              defs = shlex.split(next(s.split('=',1)[1] for s in m.splitlines() if s.startswith('export CONFIG_DEFINES ')))
+              assert all(re.fullmatch(r'-D[A-Za-z_][A-Za-z0-9_]*(?:=.*)?',s) for s in defs)
+              assert '-DCONFIG_KERNEL_INTEGRITY' in defs
+              units_mod = sorted(set(re.findall(r'\$\(SOURCE_DIR\)/'+module+r'/([a-zA-Z0-9_+./-]+\.cpp)\b',m)))
+              assert all('..' not in Path(n).parts and not Path(n).is_absolute() for n in units_mod)
+              projects[module] = (objdir,defs,units_mod)
+              print('SOURCE GROUP',module,len(units_mod),len(defs),sha((objdir/'meta_features.h').read_bytes()))
+              print('C inputs', [s for s in units_mod if s.endswith('IOPlatformExpert.cpp')])
+
+          modules['iokit']=['-DDRIVER_PRIVATE','-DIOKIT_KERNEL_PRIVATE','-DDRIVERKIT_PRIVATE=1','-DIOMATCHDEBUG=1',
+                            '-DIOALLOCDEBUG=1','-DPRIVATE_WIFI_ONLY=1','-DIOASSERT=1']
+          cpp = [a for a in modflags('iokit') if a not in ('-std=gnu11','-I'+str(base))]+[
+                    '-std=gnu++2b','-fsized-deallocation','-fapple-kext','-fno-common','-fno-builtin','-ftrivial-auto-var-init=zero',
+                    '-fno-c++-static-destructors','-I'+str(base/'iig')]
+          assert 'Kernel/IOPlatformExpert.cpp' in projects['iokit'][-1]
+          native_jobs = ['xnu/iokit/Kernel/IOPlatformExpert.cpp','drivers/ArmCpu/ArmCpu.cpp','drivers/ArmDTPlatform/ArmDTPlatform.cpp']
+
+          assert len(projects['iokit'][1])==170 and len(projects['iokit'][2])==82
+          assert all(p in projects['iokit'][2] for p in ('Kernel/IOCPU.cpp','Kernel/IODeviceTreeSupport.cpp'))
+          assert '-DCONFIG_KERNEL_INTEGRITY' in cpp and '-DIOKIT_KERNEL_PRIVATE' in cpp
+          # Use the real IOPlatformExpert compilation command as the basis of the platform builds.
+          receipt = base/'objects/IOPlatformExpert.cpo.json'
+          ok_iokit,msg = trial(native_jobs[0],cpp+['-MJ',str(receipt)])
+          print(msg)
+          assert ok_iokit and receipt.is_file()
+          record = json.JSONDecoder().raw_decode(receipt.read_text())[0]
+          assert Path(record['file']).name == 'IOPlatformExpert.cpp'
+          ar = record['arguments']
+          recorded_defs = {v[2:] for v in ar if v.startswith('-D') and len(v)>2} | {ar[i+1] for i,v in enumerate(ar[:-1]) if v=='-D'}
+          assert {'IOKIT_KERNEL_PRIVATE','ARM64_BOARD_CONFIG_BCM2837','CONFIG_KERNEL_INTEGRITY'} <= recorded_defs
+          print('IOPlatformExpert command recorded, matching target flags for platform builds')
+          pe_core = ('IOPlatformExpert','IOCPU','IODeviceTreeSupport')
+          for name in pe_core[1:]:
+              ok_driver,msg = trial('xnu/iokit/Kernel/'+name+'.cpp',cpp)
+              print(msg)
+              assert ok_driver
+          io_inputs = [base/'objects'/(n+'.o') for n in pe_core]
+          consumer_exports = set().union(*(names(p) for p in io_inputs))
+          forced = []
+          driver_classes = set()
+          driver_jobs = native_jobs[1:]
+          driver_flags = [*cpp,'-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-c99-designator',
+                          '-Wno-reorder-init-list','-Wno-deprecated-enum-enum-conversion','-Wno-unnecessary-virtual-specifier',
+                          '-Wno-missing-designated-field-initializers']
+          for src in driver_jobs:
+              ok_driver,msg = trial(src,driver_flags)
+              print(msg)
+              if not ok_driver:
+                  continue
+              name = Path(src).stem
+              obj = base/'objects'/(name+'.o')
+              boardlib = dest/('lib'+name+'.a')
+              tool('ar','rcs',boardlib,obj)
+              assert tool('ar','t',boardlib).decode().splitlines()==['__.SYMDEF SORTED',obj.name]
+              assert tool('ar','p',boardlib,obj.name)==obj.read_bytes()
+              driver_symbols = {s for s in names(boardlib) if name in s}
+              assert len(driver_symbols)>=5,sorted(driver_symbols)
+              hits = names(obj,False) & consumer_exports
+              assert hits, name
+              print('BOARD ARCHIVE',boardlib.name,'bytes',boardlib.stat().st_size,'sha256',sha(boardlib.read_bytes()),
+                    'class exports',len(driver_symbols),'imports supplied by IOKit group',len(hits))
+              driver_classes |= driver_symbols
+              forced += ['-force_load',boardlib]
+          assert len(forced) == 4
+
+          board_partial = base/'out/BCM2837-iokit-board.partial.o'
+          run(['xcrun','ld','-r','-arch','arm64e','-platform_version','ios','26.0','26.5',
+               '-filelist',pe_list,*inputs,*io_inputs,'-L'+str(dest),'-lfirehose_kernel',*forced,'-o',board_partial])
+          data = board_partial.read_bytes()
+          assert struct.unpack_from('<4I',data)==(0xfeedfacf,0x100000c,0xc0000002,1)
+          joined = names(board_partial)
+          remaining = names(board_partial,False)
+          assert driver_classes <= joined,sorted(driver_classes-joined)
+          assert not {s for s in remaining if s.startswith('___firehose_')}
+          print('BOARD PARTIAL LINK:',len(inputs)+len(pe_order)+len(io_inputs),'kernel objects + libfirehose_kernel.a + libArmCpu.a + libArmDTPlatform.a; bytes',len(data),'sha256',sha(data))
+          print('Verified board class exports',len(driver_classes),'unresolved external symbols',len(remaining))
+          print('No complete kernel, KDK binary support library or guest boot claimed.')
           PY

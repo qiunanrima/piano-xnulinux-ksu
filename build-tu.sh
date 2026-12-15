@@ -67,18 +67,20 @@ makefile = pathlib.Path(sys.argv[1]).read_text()
 line = next((x.partition('=')[2] for x in makefile.splitlines()
              if x.startswith('export CONFIG_DEFINES ')), '')
 assert line, "Generated Makefile has no CONFIG_DEFINES"
-args = shlex.split(line, posix=False)
+args = shlex.split(line, posix=True)
 assert args and all(re.fullmatch(r'-D[A-Za-z_][A-Za-z0-9_]*(?:=.*)?', a) for a in args)
 assert any(a.startswith('-DCONFIG_SCHED_TIMESHARE_CORE') for a in args), "Official VMAPPLE MacOSX config did not select expected scheduler"
 pathlib.Path(sys.argv[2]).write_bytes(b''.join(a.encode() + b'\0' for a in args))
 PY
 mapfile -d '' config_defines < "$work/defines.nul"
 printf 'Apple-generated CONFIG_DEFINES: %s arguments\n' "${#config_defines[@]}"
-install -m 644 "$src/san/coverage/kcov_data.h" "$exports/san/kcov_data.h"
+for name in kcov.h kcov_data.h kcov_ksancov.h kcov_ksancov_data.h kcov_stksz.h kcov_stksz_data.h; do
+  install -m 644 "$src/san/coverage/$name" "$exports/san/$name"
+done
 set +e
 clang-19 --target=arm64e-apple-macosx15.0 -march=armv8.5a+sme2 -std=gnu11 -ffreestanding -nostdlibinc \
   -DKERNEL -DKERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DMACH_KERNEL_PRIVATE -DPRIVATE \
-  "${config_defines[@]}" -DDEVELOPMENT=1 -DDEBUG=0 -DARM64_BOARD_CONFIG_VMAPPLE -DXNU_PLATFORM_MacOSX -DMACH_KERNEL -include "$out/meta_features.h" \
+  "${config_defines[@]}" -DDEVELOPMENT=1 -DDEBUG=0 -DARM64_BOARD_CONFIG_VMAPPLE -DXNU_PLATFORM_MacOSX -DXNU_TARGET_OS_OSX -DMACH_KERNEL -include "$out/meta_features.h" \
   -I"$out" -I"$src" -I"$src/osfmk" -I"$src/bsd" -I"$src/pexpert" \
   -I"$src/libkern" -I"$src/iokit" -I"$src/EXTERNAL_HEADERS" -I"$src/osfmk/libsa" -I"$exports" \
   -c "$src/osfmk/arm64/arm_vm_init.c" -o "$work/arm_vm_init.o"

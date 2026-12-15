@@ -7,7 +7,7 @@ jobs:
   compile:
     if: github.repository == 'qiunanrima/piano-xnulinux-ksu' && github.ref == 'refs/heads/build/piano-bcm2837-mig'
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 38
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
@@ -115,6 +115,7 @@ jobs:
                      '7083ed950795b6b5db567a1650b20e2064e383efd5f3302950ef61cb9348badf') as t:
               patches = {m.name:t.extractfile(m).read() for m in t if m.isfile() and '/patches/xnu-12377/00' in m.name}
 
+              board_recipe = next(t.extractfile(m).read().decode() for m in t if m.name.endswith('/k27/x12377/build-kernel.sh'))
               prepare_board(t)
 
           # Only target-selection and CPU headers; preserve the original XNU pointer authentication definitions.
@@ -607,7 +608,7 @@ jobs:
               assert set(actual)==(set(args)|({'-DCONFIG_APPLE_AMCC'} if positive else set()))
               units0 = set(re.findall(r'\$\(SOURCE_DIR\)/(osfmk/[^ \n\t\\]+)',generated))
               selected = sum('osfmk/arm64/'+n in units0 for n in wanted)
-              print('PLATFORM MANIFEST',tag,'CONFIG_APPLE_AMCC',int(positive),'sources',len(units0),'AMCC sources',selected)
+              print('PLATFORM MANIFEST',tag,'CONFIG_APPLE_AMCC',int(positive),'concrete C and assembly sources',len([n for n in units0 if n.endswith(('.c','.s','.S')) and '$' not in n]),'AMCC sources',selected)
               return units0,selected
           stock0,count0 = selection('apple',original,False)
           dvm0,count1 = selection('dvm',dvm,False)
@@ -624,6 +625,39 @@ jobs:
           assert sha(norm.encode())=='0cc8db2eb63e9c817d0a3a106065c69664cd2c8f1c14ccc6d32ac7492eb57142'
           manifest.write_text(norm)
           print('AMCC selector in the working tree: config_apple_amcc; no other source-list changes')
+
+          # Use only the two Apple-family tunable selector hunks. Do not import any other start.s changes.
+          startup=apple/'osfmk/arm64/start.s'
+          assert sha(startup.read_bytes())=='a5c1a95b087f62f9e548bed7a0274cf420af1d69bfd656c1481d629093e2b07a'
+          assert not (apple/'osfmk/arm64/tunables/tunables.s').exists()
+          board_cpp = [a for a in cc if not a.startswith('-std=')]
+          for board_name,is_apple in [('BCM2837',False),('T6000',True)]:
+              checks=[a.replace('BOARD_CONFIG_BCM2837','BOARD_CONFIG_'+board_name) for a in board_cpp]
+              macros=run([*checks,'-x','assembler-with-cpp','-E','-dM','-'],input=b'#include <pexpert/arm64/board_config.h>\n',capture_output=True).stdout
+              assert (b'#define APPLE_ARM64_ARCH_FAMILY 1\n' in macros)==is_apple
+              assert ('#define ARM64_BOARD_CONFIG_'+board_name+' 1\n').encode() in macros
+              print('PLATFORM TUNABLES',board_name,'APPLE_ARM64_ARCH_FAMILY',is_apple)
+          part=p1.decode().split('diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s\n')[1].split('\ndiff --git ')[0]
+          hunks=re.split(r'(?m)(?=^@@ -)',part)
+          assert len(hunks)==5
+          for num,directive in [(1,'#include <arm64/tunables/tunables.s>'),(4,'APPLY_TUNABLES x12, x13, x14')]:
+              h=hunks[num]
+              assert [x for x in h.splitlines() if x.startswith(('+','-')) and x not in ('+',)]==['+#if defined(APPLE_ARM64_ARCH_FAMILY)','+#endif']
+              assert h.index('+#if')<h.index(directive)<h.index('+#endif')
+              lines=h.splitlines()[1:]
+              old='\n'.join(s[1:] for s in lines if not s.startswith('+'))
+              new='\n'.join(s[1:] for s in lines)
+              raw=startup.read_text()
+              assert raw.count(old)==1
+              startup.write_text(raw.replace(old,new))
+          print('PLATFORM TUNABLES selected two verified upstream hunks',sha(startup.read_bytes()))
+
+          # DVM's documented Xcode naming/style options only. All other warnings stay fatal.
+          style='reserved-identifier pre-c11-compat missing-designated-field-initializers suggest-override unnecessary-virtual-specifier suggest-destructor-override ms-bitfield-padding'.split()
+          assert all('-Wno-'+k in board_recipe for k in style)
+          diag=['-Wno-reserved-identifier']+['-Wno-error='+k for k in style[1:]]
+          run([*target,'-Werror',*diag,'-fsyntax-only','-x','c','/dev/null'])
+          print('XNU DIAGNOSTICS',diag,'Werror remains enabled')
           pin = ['CoreEntitlements/CoreEntitlements.h','CoreEntitlements/CoreEntitlementsPriv.h',
                  'CoreEntitlements/V2/API.h','CoreEntitlements/V2/Kernel.h','CodeSignature/Entitlements.h',
                  'TrustCache/API.h','TrustedExecutionMonitor/API.h','img4/firmware.h','img4/nonce.h',
@@ -650,16 +684,36 @@ jobs:
               'ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e','RC_DARWIN_KERNEL_VERSION=25.5.0','RC_ProjectSourceVersion=12377.121.6',
               'DEPLOYMENT_TARGET_FLAGS=-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX',
               'DEPLOYMENT_LINKER_FLAGS=-Wl,-ios_version_min,26.0',
-              'CFLAGS_EXTRA=-DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1',
+              'CFLAGS_EXTRA=-DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -ferror-limit=25 '+' '.join(diag),
               'INCFLAGS_SDK='+public_includes, 'INCFLAGS_PLATFORM='+platform_includes,
               'LD_KERNEL_ARCHIVES='+archives,'MAKE_SYMBOL_ALIASING='+str(adapter),
-              'MIGCOM='+str(mig),'MAKEJOBS=-j4','OBJROOT='+str(objroot),'SYMROOT='+str(full/'sym'),'DSTROOT='+str(full/'dst')]
+              'BUILD_LTO=0','MIGCOM='+str(mig),'MAKEJOBS=-j4','OBJROOT='+str(objroot),'SYMROOT='+str(full/'sym'),'DSTROOT='+str(full/'dst')]
           print('XNU MAKE FLAGS',shlex.join(params))
           def buildphase(phase):
               log = full/(phase+'.log')
               print('XNU MAKE START',phase,flush=True)
               with log.open('wb') as f:
-                  p = sp.run(['/usr/bin/make','-C',str(apple),'-k',phase,*params],stdout=f,stderr=sp.STDOUT)
+                  p=sp.Popen(['/usr/bin/make','-C',str(apple),'-k',phase,*params],stdout=f,stderr=sp.STDOUT)
+                  known = set()
+                  while p.poll() is None:
+                      try:
+                          p.wait(timeout=75)
+                      except sp.TimeoutExpired:
+                          progress = log.read_text(errors='replace')
+                          counts = collections.Counter()
+                          root = objroot/'DEVELOPMENT_ARM64_BCM2837'
+                          for fmt in ('*.o','*.cpo'):
+                              for obj in root.rglob(fmt):
+                                  if obj.is_file() and obj.stat().st_size >= 32:
+                                      counts[obj.relative_to(root).parts[0]]+=1
+                          print('MAKE PROGRESS (file counts only)',phase,len(progress.splitlines()),dict(counts),flush=True)
+                          for line in progress.splitlines():
+                              if 'error:' not in line:
+                                  continue
+                              issue=line.partition('error:')[-1].strip()
+                              if issue not in known and len(known)<20:
+                                  print('MAKE EARLY DIAGNOSTIC',line[:300],flush=True)
+                                  known.add(issue)
               text = log.read_text(errors='replace')
               out = text.splitlines()
               print('XNU MAKE DONE',phase,'exit',p.returncode,'log lines',len(out),'sha256',sha(log.read_bytes()))
@@ -673,6 +727,7 @@ jobs:
                           lines.append(s)
                       seen[part] += 1
               print('XNU MAKE DIAGNOSTICS',phase,len(seen),'distinct;',sum(seen.values()),'total')
+              print('MAKE DIAGNOSTIC CATEGORIES',phase,collections.Counter(re.findall(r'\[-W[^\]]*?(-W[a-z][a-z0-9-]+)\]',text)).most_common(24))
               for s in lines[:64]:
                   print('MAKE ISSUE',s[:340])
               for pattern in (r"'([^']+)' file not found",r'"([^"]+)" file not found',r'Unable to locate ([^\s]+)',r"No rule to make target [^A-Za-z./]([^',]+)"):
@@ -683,7 +738,8 @@ jobs:
                   print('MAKE TAIL',s[:290])
               return p.returncode
 
-          status = {phase:buildphase(phase) for phase in ('setup','exporthdrs','build')}
+          status = {phase:buildphase(phase) for phase in ('setup','installhdrs','exporthdrs','build')}
+          print('APPLE STAGED HEADERS',sum(p.is_file() and p.suffix=='.h' for p in (full/'dst').rglob('*')))
           print('XNU PHASE CODES',status)
           hdrs = [p for p in (objroot/'EXPORT_HDRS').rglob('*') if p.is_file()]
           print('XNU EXPORTED HEADERS',len(hdrs))
@@ -720,9 +776,49 @@ jobs:
               text = official.read_text()
               actual = shlex.split(next(s.split('=',1)[1] for s in text.splitlines() if s.startswith('export CONFIG_DEFINES ')))
               selected = set(re.findall(r'\$\(SOURCE_DIR\)/(osfmk/[^ \n\t\\]+)',text))
-              print('APPLE MAKE CHECK',len(actual),'defines;',len(selected),'osfmk sources; flags identical',set(actual)==set(args))
+              print('APPLE MAKE CHECK',len(actual),'defines;',len(selected),'osfmk source expressions; flags identical',set(actual)==set(args))
               print('APPLE MAKE CRITICAL OPTIONS',sorted(a for a in actual if any(k in a for k in ('INTEGRITY','PMAP_PPL','CONFIG_APPLE_AMCC','SIGNING'))))
               assert selected==norm0 and {'-DCONFIG_PMAP_PPL','-DCONFIG_KERNEL_INTEGRITY'}<=set(actual)
+
+
+          # Cross-check the actual native Makefile OBJS inventory, not arbitrary .o/.cpo files from the bootstrap.
+          manifest_rows = []
+          success_by_component = collections.Counter()
+          miss = collections.defaultdict(list)
+          format_counts = collections.Counter()
+          for group in ('osfmk','bsd','libkern','iokit','pexpert','libsa','security','san'):
+              dd = builddir/group/'DEVELOPMENT'
+              if not (dd/'Makefile').exists():
+                  print('MAKE COMPONENT configuration missing',group)
+                  continue
+              m = (dd/'Makefile').read_text()
+              decl = re.search(r'^OBJS\s*=\s*(.*)',m.replace('\\\n',' '),re.M)
+              assert decl and decl.group(1)
+              unit_names = decl.group(1).split()
+              assert len(unit_names)==len(set(unit_names))
+              for name in unit_names:
+                  assert name==Path(name).name and name.endswith(('.o','.cpo'))
+                  manifest_rows.append(group+'/'+name)
+                  obj = dd/name
+                  if not obj.is_file() or obj.stat().st_size < 32:
+                      miss[group].append(name)
+                      continue
+                  with obj.open('rb') as f:
+                      head=f.read(24)
+                  magic,cpu,subtype,kind = struct.unpack_from('<4I',head)
+                  if (magic,cpu,subtype,kind)==(0xfeedfacf,0x100000c,0xc0000002,1):
+                      family='arm64e-kernel-MachO'
+                  elif magic==0x0b17c0de and cpu==0 and subtype==20 and struct.unpack_from('<I',head,16)[0]==0x100000c and head[20:24]==b'BC\xc0\xde' and kind+20<=obj.stat().st_size:
+                      family='arm64-LLVM-bitcode-not-linked'
+                  else:
+                      family='other-'+head[:16].hex()
+                      miss[group].append(name)
+                  format_counts[family]+=1
+                  if not family.startswith('other-'):
+                      success_by_component[group]+=1
+              print('MAKE COMPONENT',group,'requested',len(unit_names),'checked',success_by_component[group],'missing/other',len(miss[group]),'sample',miss[group][:8])
+          print('MAKE FORMATS',dict(format_counts))
+          print('MAKE MANIFEST',len(manifest_rows),sha(('\n'.join(manifest_rows)+'\n').encode()),'checked',sum(success_by_component.values()))
 
           if any(status.values()):
               raise SystemExit('Apple XNU make did not pass. The verified public archives are not a kernel.')

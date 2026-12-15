@@ -3,6 +3,9 @@ on:
   push:
     branches: ['build/piano-kdk-preflight']
 permissions: {}
+concurrency:
+  group: piano-kdk-full-build
+  cancel-in-progress: true
 jobs:
   compile:
     if: github.repository == 'qiunanrima/piano-xnulinux-ksu' && github.ref == 'refs/heads/build/piano-kdk-preflight'
@@ -834,7 +837,11 @@ jobs:
           if len(kernel_roots) != 1:
               raise SystemExit('Expected exactly one KDK KernelSupport root in unpacked package')
           kdkroot = kernel_roots.pop()
-          public_includes += ' -I'+str(stage)
+          platform_root = expanded/'KDK_SDK.pkg/Payload/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform'
+          if not (platform_root/'TrustCache/Types.h').is_file():
+              raise SystemExit('KDK platform includes not found under signed SDK payload')
+          public_includes += ' -I'+str(stage)+' -I'+str(kdkroot/'System/Library/KernelSupport')
+          platform_includes += ' -I'+str(platform_root)
           board_name = 'libBCM2837.os.DEVELOPMENT.a'
           print('KDK_25F84_HEADERS_VERIFIED',len(headers))
           print('KDK_BCM2837_BOARD_ARCHIVE_PRESENT',(kdkroot/'System/Library/KernelSupport'/board_name).is_file())

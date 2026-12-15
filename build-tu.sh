@@ -64,10 +64,10 @@ done
 python3 - "$out/Makefile" "$work/defines.nul" <<'PY'
 import pathlib, re, shlex, sys
 makefile = pathlib.Path(sys.argv[1]).read_text()
-line = re.search(r'^export CONFIG_DEFINES\s*=([^
-]*)$', makefile, re.MULTILINE)
+line = next((x.partition('=')[2] for x in makefile.splitlines()
+             if x.startswith('export CONFIG_DEFINES ')), '')
 assert line, "Generated Makefile has no CONFIG_DEFINES"
-args = shlex.split(line[1], posix=False)
+args = shlex.split(line, posix=False)
 assert args and all(re.fullmatch(r'-D[A-Za-z_][A-Za-z0-9_]*(?:=.*)?', a) for a in args)
 assert any(a.startswith('-DCONFIG_SCHED_TIMESHARE_CORE') for a in args), "Official VMAPPLE MacOSX config did not select expected scheduler"
 pathlib.Path(sys.argv[2]).write_bytes(b''.join(a.encode() + b'\0' for a in args))

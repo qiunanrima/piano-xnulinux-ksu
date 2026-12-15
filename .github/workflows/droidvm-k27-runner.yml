@@ -1,53 +1,85 @@
-name: DroidVM k27 public source preflight
+name: DroidVM k27 full compile (no upload)
 on:
   push:
     branches: ['ci/droidvm-k27-runner']
     paths: ['.github/workflows/droidvm-k27-runner.yml']
 permissions: {}
+concurrency:
+  group: droidvm-k27-full
+  cancel-in-progress: false
 jobs:
-  public-preflight:
+  full-compile:
     if: github.ref == 'refs/heads/ci/droidvm-k27-runner'
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 130
     env:
       GIT_TERMINAL_PROMPT: '0'
     steps:
-      - name: Verify Ubuntu, Docker, space and pinned source tree
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Compile k27 kernel, drivers and kernel collection without boot or upload
         shell: bash
         run: |
           set -euo pipefail
           umask 077
-          . /etc/os-release
-          test "$ID" = ubuntu && test "$VERSION_ID" = '24.04'
-          printf 'RUNNER=%s %s\n' "$PRETTY_NAME" "$(uname -m)"
-          printf 'DOCKER_SERVER=%s\n' "$(docker info --format '{{.ServerVersion}}')"
-          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
-          printf 'TEMP_FREE_GIB=%s\n' "$((free_kib / 1024 / 1024))"
-          test "$free_kib" -ge 4194304 || { echo 'Source preflight needs at least 4 GiB free'; exit 1; }
-          work=$(mktemp -d "$RUNNER_TEMP/k27-public.XXXXXX")
+          work=$(mktemp -d "$RUNNER_TEMP/k27.XXXXXX")
           trap 'rm -rf -- "$work"' EXIT
-          pin_git() {
-            git init -q "$1"
-            git -C "$1" -c core.hooksPath=/dev/null fetch -q --depth 1 "$2" "$3"
-            git -C "$1" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
-            test "$(git -C "$1" rev-parse HEAD)" = "$3"
-          }
-          pin_git "$work/droidvm" https://github.com/Droid-VM/macOS-DroidVM.git 524d27bf57ae92375aa39e3a81e11727c08973ff
-          pin_git "$work/xnu" https://github.com/apple-oss-distributions/xnu.git ac9718fb1af618d5ce8678d0dc6e8a58f252216f
-          python3 - "$work/droidvm" "$work/xnu" <<'PY'
-          import json, pathlib, subprocess, sys
-          droid, xnu = map(pathlib.Path, sys.argv[1:])
-          lock = json.loads((droid/'configs/env.lock.json').read_text())
-          assert lock['git']['xnu']['commit'] == 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
-          spec = lock['x12377']
-          assert spec['k27_tree'] == '632705336e4926496a8594ace957b0271b1cd7be'
-          series = [p for pattern in spec['series'] for p in sorted((droid/spec['patches']).glob(pattern))]
-          assert series and len(set(series)) == len(series)
-          subprocess.run(['git','-C',str(xnu),'-c','core.hooksPath=/dev/null','-c','user.name=source-preflight',
-                          '-c','user.email=source-preflight@localhost','am','-q','--committer-date-is-author-date',
-                          *map(str, series)], check=True)
-          tree = subprocess.check_output(['git','-C',str(xnu),'rev-parse','HEAD^{tree}'], text=True).strip()
-          assert tree == spec['k27_tree'], (tree, spec['k27_tree'])
-          print(f'K27_PATCHED_PUBLIC_TREE={tree} PATCH_COUNT={len(series)}')
+          stage() {
+            local name=$1; shift
+            echo "START $name"
+            if "$@" > "$work/$name.log" 2>&1; then
+              echo "PASS $name"
+            else
+              local rc=$?
+              python3 - "$name" "$work/$name.log" <<'PY'
+          import pathlib,re,sys
+          name,p=sys.argv[1:]
+          s=pathlib.Path(p).read_text(errors="replace")
+          cats={"disk-full":r"No space left", "missing-file":r"No such file or directory", "download":r"Could not resolve host|Failed to connect|HTTP Error|timed out|Returned error: 4|Returned error: 5", "permission":r"Permission denied|Operation not permitted", "compiler":r"fatal error:|clang: error:|error: use of", "link":r"Undefined symbols|undefined reference|ld: symbol", "digest":r"mismatch|sha256 differs"}
+          for category,pattern in cats.items():
+              n=len(re.findall(pattern,s,re.I))
+              if n: print(f"{name} {category}: {n}")
           PY
-          echo 'Scope: public source reconstruction only. No SDK, KDK, kernel build or boot.'
+              echo "FAIL $name (exit $rc)"
+              return "$rc"
+            fi
+          }
+          docker info --format '{{.ServerVersion}}'
+          git init -q "$work/src"
+          git -C "$work/src" fetch -q --depth=1 https://github.com/Droid-VM/macOS-DroidVM.git 524d27bf57ae92375aa39e3a81e11727c08973ff
+          git -C "$work/src" checkout -q --detach FETCH_HEAD
+          cd "$work/src"
+          test "$(git rev-parse HEAD)" = 524d27bf57ae92375aa39e3a81e11727c08973ff
+          curl -fLsS --retry 2 --max-time 90 https://apt.llvm.org/llvm.sh -o "$work/llvm.sh"
+          stage llvm sudo bash "$work/llvm.sh" 21
+          mapfile -t aptdeps < <(python3 -c 'import json; print("\n".join(p for p in json.load(open("configs/env.lock.json"))["host"]["apt"] if p != "docker.io"))')
+          stage packages sudo apt-get install -y -q "${aptdeps[@]}"
+          export PATH="/usr/lib/llvm-21/bin:$PATH"
+          mapfile -t pydeps < <(python3 -c 'import json; print("\n".join(json.load(open("configs/env.lock.json"))["host"]["python"]["pip"]))')
+          stage python python3 -m pip install -q "${pydeps[@]}"
+          stage toolchain python3 scripts/setup-env.py toolchain
+          stage xnu_environment python3 scripts/setup-env.py x12377
+          stage board_sources python3 scripts/setup-env.py sources --part kernel
+          stage xnu_kernel python3 scripts/product.py kernel
+          stage native_kexts python3 scripts/product.py kexts
+          stage ipsw_tool python3 scripts/setup-env.py sources --part inputs
+          profile=configs/macos-27.2-26B123.json
+          inputdir=out/verified-26B123
+          stage ipsw_inventory python3 scripts/macos-inputs.py --profile "$profile" --output "$inputdir/inventory"
+          stage ipsw_kc python3 scripts/macos-fetch-member.py KernelCache --profile "$profile" --inventory "$inputdir/inventory/identities.json" --identity vma2macosap --output-dir "$inputdir" --jobs 4
+          echo "d38b044b59e856754e573885d592979c26ec016a8406bf1dc344cf146dc82625  $inputdir/kernelcache.release.vma2" | sha256sum -c
+          mkdir -p out/kc
+          stage decode_kc toolchains/ipsw/ipsw img4 im4p extract -o out/kc/kc27.bin "$inputdir/kernelcache.release.vma2"
+          echo "01332067965f721b7e6984348510b717ff346d253d7639212dcd9f6c6161afaf  out/kc/kc27.bin" | sha256sum -c
+          stage link_kc python3 scripts/product.py kc
+          python3 - <<'PY'
+          import hashlib, pathlib, struct
+          for name,typ in [("kernel-k27.macho",2),("kc-k27.bin",12)]:
+              p = pathlib.Path("out/k27") / name
+              with p.open("rb") as f:
+                  magic,cpu,sub,filetype=struct.unpack("<IIII", f.read(16))
+                  assert (magic,cpu,sub & 0xffffff,filetype)==(0xfeedfacf,0x0100000c,2,typ), name
+                  f.seek(0)
+                  print(name, p.stat().st_size, hashlib.file_digest(f,"sha256").hexdigest())
+          PY

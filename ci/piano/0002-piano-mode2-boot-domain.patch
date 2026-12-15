@@ -1,0 +1,173 @@
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -15,6 +15,7 @@
+ #include "adt.h"
+ #include "world.h"
+ #include "../xnu-patches/include/linux64_abi.h"
++#include "../xnu-patches/include/linux64_m2_boot.h"
+ 
+ #ifdef XNU_EARLY_IMAGE
+ /* Reject unsupported options explicitly; Linux can ignore unknown module parameters. */
+@@ -2291,6 +2292,25 @@
+ 		logs("xnu: _linux64_host_events or _linux64_ipi_pending missing or invalid (stale kernel incompatible with host ABI)");
+ 		return -22;
+ 	}
++	/* Optional, versioned mode-2 registration. Older images have no slot;
++	 * their existing early-print path is unchanged (no fix claimed). */
++	if (mode == 2 && !el0_mode) {
++		u64_t sym = macho_sym(&img, "_linux64_m2_boot_v1");
++		if (sym) {
++			struct linux64_m2_domain *slot = (void *)sym;
++			if ((sym & 7) || !va_in_loaded_segs_prot(&img, sym, sizeof(*slot), 3) ||
++			    va_in_loaded_segs_prot(&img, sym, sizeof(*slot), 4) ||
++			    img.filetype == MH_FILESET || ba->virtBase != (u64_t)img.region.va ||
++			    ba->memSize != img.region.size || ba->memSizeActual != img.region.size ||
++			    ba->physBase != XNU_FAKE_PHYS || ba->topOfKernelData < ba->physBase ||
++			    ba->topOfKernelData - ba->physBase < img.vmhigh - img.vmlow ||
++			    !linux64_m2_register(slot, mode, el0_mode, (u64_t)img.region.va,
++			    XNU_FAKE_PHYS, img.region.size, ba->topOfKernelData)) {
++				logs("xnu: invalid mode2 bootstrap domain");
++				return -22;
++			}
++		}
++	}
+ 	xnu_host_events = (volatile unsigned int *)a_events;
+ 	xnu_ipi_pending = (volatile unsigned int *)a_pending;
+ 	if (el0_mode) {
+--- /dev/null
++++ b/xnu-patches/include/linux64_m2_boot.h
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++#ifndef LINUX64_M2_BOOT_H
++#define LINUX64_M2_BOOT_H
++
++/* Optional v1 handoff for software bookkeeping only. No host PA, mapping or
++ * permission is supplied here. Only the loader can register its own allocation. */
++#define LINUX64_M2_QUERY 0x4d32505400010000ULL
++#define LINUX64_M2_READY 0x4d32505400010002ULL
++#define LINUX64_M2_PA0   0x800000000ULL
++#define LINUX64_M2_GRAN  4096ULL
++
++struct linux64_m2_domain {
++	unsigned long long state, va, pa, bytes, first;
++};
++
++static inline int
++linux64_m2_valid(const struct linux64_m2_domain *d)
++{
++	return d && d->state == LINUX64_M2_READY && d->va && d->pa == LINUX64_M2_PA0 &&
++	    !((d->va | d->pa | d->bytes | d->first) & (LINUX64_M2_GRAN - 1)) &&
++	    d->bytes >= LINUX64_M2_GRAN && d->bytes <= ~0ULL - d->va &&
++	    d->bytes <= ~0ULL - d->pa && d->first > d->pa &&
++	    d->first - d->pa <= d->bytes - LINUX64_M2_GRAN;
++}
++
++/* No partial registration. The caller separately checks the loaded data
++ * symbol, ABI, image size and that args describe the actual allocation. */
++static inline int
++linux64_m2_register(struct linux64_m2_domain *slot, int mode, int el0,
++    unsigned long long va, unsigned long long pa, unsigned long long bytes,
++    unsigned long long first)
++{
++	struct linux64_m2_domain d = { LINUX64_M2_READY, va, pa, bytes, first };
++	if (!slot || mode != 2 || el0 || slot->state != LINUX64_M2_QUERY ||
++	    slot->va || slot->pa || slot->bytes || slot->first || !linux64_m2_valid(&d)) {
++		return 0;
++	}
++	*slot = d;
++	return 1;
++}
++
++static inline int
++linux64_m2_matches(const struct linux64_m2_domain *d, int hosted, int el0,
++    unsigned long long granule, unsigned long long va, unsigned long long pa,
++    unsigned long long bytes, unsigned long long first)
++{
++	return hosted && !el0 && granule == LINUX64_M2_GRAN && linux64_m2_valid(d) &&
++	    d->va == va && d->pa == pa && d->bytes == bytes && d->first == first;
++}
++
++/* The input must be the exact page just returned by alloc_ptpage, not merely
++ * some page in the region. A false result must never fall back to host PA. */
++static inline int
++linux64_m2_new_page(const struct linux64_m2_domain *d, unsigned long long va,
++    unsigned long long after, unsigned long long *out)
++{
++	unsigned long long delta, pa;
++	if (!out || !linux64_m2_valid(d) || (va & (LINUX64_M2_GRAN - 1)) || va < d->va) {
++		return 0;
++	}
++	delta = va - d->va;
++	if (delta > d->bytes - LINUX64_M2_GRAN) {
++		return 0;
++	}
++	pa = d->pa + delta;
++	if (pa < d->first || after != pa + LINUX64_M2_GRAN) {
++		return 0;
++	}
++	*out = pa;
++	return 1;
++}
++#endif
+--- /dev/null
++++ b/xnu-patches/0024-linux64-bound-mode2-boot-pages.patch
+@@ -0,0 +1,59 @@
++--- a/osfmk/arm64/arm_vm_init.c
+++++ b/osfmk/arm64/arm_vm_init.c
++@@ -479,4 +479,24 @@
++ 		return vaddr;
++ 	}
+++}
+++
+++/* This optional host registration is filled before arm_init. */
+++#include <linux64/linux64_m2_boot.h>
+++struct linux64_m2_domain linux64_m2_boot_v1 = { LINUX64_M2_QUERY, 0, 0, 0, 0 };
+++static boolean_t linux64_m2_boot_active;
+++
+++/* Only call immediately after alloc_ptpage(), while building software tables. */
+++static pmap_paddr_t
+++linux64_new_boot_table_pa(vm_offset_t va)
+++{
+++	unsigned long long pa;
+++	if (!linux64_m2_boot_active) {
+++		return kvtophys(va);
+++	}
+++	if (!linux64_m2_new_page(&linux64_m2_boot_v1, va, avail_start, &pa) ||
+++	    (pa & ARM_TTE_TABLE_MASK) != pa) {
+++		panic("LINUX64: invalid mode2 bootstrap table page");
+++	}
+++	return (pmap_paddr_t)pa;
++ }
++ 
++@@ -1028,5 +1048,5 @@
++ 			ppte = (pt_entry_t*)alloc_ptpage(pa_offset == 0);
++ 			bzero(ppte, ARM_PGBYTES);
++-			ppte_phys = kvtophys((vm_offset_t)ppte);
+++			ppte_phys = linux64_new_boot_table_pa((vm_offset_t)ppte);
++ 
++ 			*tte2 = pa_to_tte(ppte_phys) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID;
++@@ -1784,5 +1804,5 @@
++ 			/* Allocate a page and setup L1 Table TTE in L1 */
++ 			ptpage_vaddr = alloc_ptpage(static_map);
++-			*l1_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | table_attrs;
+++			*l1_tte = (linux64_new_boot_table_pa(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | table_attrs;
++ 			bzero((void *)ptpage_vaddr, ARM_PGBYTES);
++ 		}
++@@ -1931,4 +1951,11 @@
++ 	 */
++ 	first_avail_phys = avail_start = args->topOfKernelData;
+++	if (linux64_hook && linux64_m2_boot_v1.state != LINUX64_M2_QUERY) {
+++		if (!linux64_m2_matches(&linux64_m2_boot_v1, !!linux64_hook, linux64_el0,
+++		    ARM_PGBYTES, gVirtBase, gPhysBase, real_phys_size, avail_start)) {
+++			panic("LINUX64: inconsistent mode2 bootstrap domain");
+++		}
+++		linux64_m2_boot_active = TRUE;
+++	}
++ 
++ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
++@@ -2132,4 +2159,5 @@
++ 
++ 	arm_vm_physmap_init(args);
+++	linux64_m2_boot_active = FALSE;
++ 	port_crumb = 38;
++ 	{

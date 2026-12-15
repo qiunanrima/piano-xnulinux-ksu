@@ -1,0 +1,26 @@
+name: Piano GKI compile only
+'on':
+  push:
+    branches:
+      - build/piano-gki-119
+permissions:
+  contents: read
+concurrency:
+  group: piano-gki-119
+  cancel-in-progress: false
+jobs:
+  gki:
+    if: github.ref == 'refs/heads/build/piano-gki-119'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install native Ubuntu compiler and kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             clang-18 llvm-18 lld-18 make bc bison flex libelf-dev libssl-dev             dwarves kmod cpio rsync zstd xz-utils libncurses-dev
+      - name: Build and check GKI FKI and XNU loader (no Darwin image)
+        run: bash ci/piano/piano-gki-build-locked.sh
+

@@ -1,0 +1,11 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -11,6 +11,7 @@
+         "fki-ko/Makefile",
+         "xnu-ko/Makefile",
+         "xnu-patches/include/linux64_abi.h",
++        "xnu-patches/include/linux64_m2_boot.h",
+     ] + glob([
+         "fki-ko/*.c",
+         "fki-ko/*.h",

@@ -1,0 +1,161 @@
+--- a/xnu-ko/xnu_main.c
++++ b/xnu-ko/xnu_main.c
+@@ -147,6 +147,14 @@
+ static struct fki_region l2page;
+ static unsigned long long *window_slot, *window_l1;
+ static unsigned char window_owned[512];
++/* Hook return values control execution, not the outcome of the guest boot.
++ * Publish a failure before stopping; the loader reports it after CPUs drain. */
++static int run_error;
++static long fail_run(int err)
++{
++	WRITE_ONCE(run_error, err);
++	return 1;
++}
+ static u64_t diag_va[6];
+ #define XNU_L1_FIRST 384	/* VM_MIN_KERNEL_ADDRESS 0xffffffe000000000 */
+ #define XNU_L1_LAST 495	/* VM_MAX_KERNEL_ADDRESS 0xfffffffbffffffff */
+@@ -1145,7 +1153,17 @@
+ 		if (kmax && ++kcount >= kmax) { logs("xnu: kprintf budget reached"); return 1; }
+ 		return 0;
+ 	}
+-	if (call == LINUX64_CALL_KERNEL_TABLES && window_l1) {	/* install XNU's kernel L1 entries (the kernel VA range only) */
++	if (call == LINUX64_CALL_KERNEL_TABLES) {
++		/* M2a owns vmalloc memory, not a native L1 window. Acknowledge
++		 * only a real installation. EL0 uses KMAP, never this call. */
++		if (!window_l1 || !window_slot) {
++			logs("xnu: kernel tables requested without an owned native window");
++			return fail_run(-95);
++		}
++		if (!a1) {
++			logs("xnu: missing kernel table");
++			return fail_run(-22);
++		}
+ 		/*
+ 		 * XNU's L1 table (cpu_tte) is read through the bootstrap window, and installing XNU's entry for the window's
+ 		 * own slot replaces that window: XNU's tables need not map cpu_tte at this stage (L3 0 here), so the rest of
+@@ -1161,10 +1179,17 @@
+ 		int n = 0, last = -1;
+ 		for (int i = XNU_L1_FIRST; i <= XNU_L1_LAST; i++) {
+ 			if (!(tte[i] & 1)) continue;
+-			if (window_l1[i] && &window_l1[i] != window_slot) { logkv("xnu: L1 slot in use by Linux, refusing:", i); return 1; }
++			if (window_l1[i] && &window_l1[i] != window_slot) {
++				logkv("xnu: L1 slot in use by Linux, refusing:", i);
++				return fail_run(-16);
++			}
+ 			window_l1[i] = tte[i]; window_owned[i] = 1; n++; last = i;
+ 		}
+-		if (last >= 0) fki_window_set(&window_l1[last], tte[last]);	/* barrier + TLB flush */
++		if (last < 0) {
++			logs("xnu: kernel table has no entries in the image window");
++			return fail_run(-22);
++		}
++		fki_window_set(&window_l1[last], tte[last]);	/* barrier + TLB flush */
+ 		logkv("xnu: XNU L1 entries installed", n);
+ 		/* Touch XNU memory through XNU's own tables now (Linux context: a fault here is a readable oops). */
+ 		logkv("xnu: probe text word", *(volatile unsigned int *)diag_va[0]);
+@@ -1174,6 +1199,7 @@
+ 		if (diag_va[4]) { volatile u64_t *pc = (void *)diag_va[4]; u64_t v = *pc; *pc = v; logkv("xnu: probe port_crumb (rw)", v); }
+ 		if (diag_va[5]) { unsigned long l = ((unsigned long (*)(const char *))diag_va[5])("xnulinux"); logkv("xnu: probe exec strlen through XNU tables", l); }
+ 		logs("xnu: probes done");
++		return 0;
+ 	}
+ 	if (call == LINUX64_CALL_PREEMPTED) {		/* XNU busy: a host IRQ preempted its user code; let Linux handle it */
+ 		fki_yield();
+@@ -1240,7 +1266,7 @@
+ 				fp = next;
+ 			}
+ 		}
+-		return 1;
++		return fail_run(-5);
+ 	}
+ 	if (call == LINUX64_CALL_CPU_START) {	/* start XNU's CPU of MPIDR a1 at linux64_cpu_entry(a2), asynchronously */
+ 		int c = linux_cpu_of_slot[LINUX64_CPU_SLOT(a1)];
+@@ -1270,8 +1296,6 @@
+ 			fki_kick_cpu(c);
+ 		return 0;
+ 	}
+-	if (call == LINUX64_CALL_KERNEL_TABLES)
+-		return 0;
+ 	if (call == LINUX64_CALL_KMAP) {
+ 		struct linux64_map_req *q = (struct linux64_map_req *)a1;
+ 		if (q)
+@@ -2419,6 +2443,7 @@
+ 		if (!cpu_thread[c]) { logkv("xnu: cannot make a thread for CPU, running with CPUs below it:", (u64_t)c); cpus = c; }
+ 	}
+ 	logs("xnu: entering arm_init");
++	WRITE_ONCE(run_error, 0);
+ 	stop_state = STOP_ACTIVE_ONE;
+ 	in_xnu = 1;
+ 	long r = el0_mode ? xnu_world_call_el0(a_init, (unsigned long)ba) : xnu_world_call(a_init, (unsigned long)ba);
+@@ -2441,6 +2466,11 @@
+ 	monitor = 0;
+ 	fki_thread_stop(fb_thread);
+ 	fb_thread = 0;
++	int err = READ_ONCE(run_error);
++	if (err) {
++		logkv("xnu: guest run failed, err", (u64_t)err);
++		return err;
++	}
+ 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
+ 	return 0;
+ }
+--- a/xnu-ko/test/test.c
++++ b/xnu-ko/test/test.c
+@@ -1419,12 +1419,44 @@
+ 	cpu_running[2] = 0;
+ 	run_bad = bad;
+ }
+-static int panic_stops_all_after(void) { return run_bad; }
+ static int c_panic_stops_all(void)
+ {
+ 	small(); sym("_linux64_cpu_entry", TARGET); firmware[0].size = st->stroff + st->strsize;
+ 	host_cpus = 4; cpus = 4; in_run = panic_stops_all_in_run;
+-	return insmod(0, panic_stops_all_after);
++	run_bad = 1;
++	return insmod(-5, 0) || run_bad || img.region.va || blob || console_open ||
++	       host_chan[CONSOLE_CHAN].foreign;
++}
++
++/* The M2a fixture has no native L1 window. Never read the supplied table,
++ * resume the guest, or report successful loading on this request. */
++static void missing_window_in_run(void)
++{
++	int bad = 0;
++
++	CK(!window_l1 && !window_slot, "mode 2 acquired a native window");
++	CK(xnu_hook(LINUX64_CALL_KERNEL_TABLES, 0, 0) == 1, "missing window resumed the guest");
++	CK(stop_run && (stop_state & STOP_COMMIT), "missing window did not stop the run");
++	run_bad = bad;
++}
++
++static int missing_window(int vm16)
++{
++	small();
++	mode = 2;
++	vm16k = vm16;
++	in_run = missing_window_in_run;
++	run_bad = 1;
++	return insmod(-95, 0) || run_bad || window_calls || window_sets || contig_calls ||
++	       img.region.va || blob || console_open || host_chan[CONSOLE_CHAN].foreign;
++}
++static int c_missing_window_16k(void) { return missing_window(1); }
++static int c_missing_window_4k(void) { return missing_window(0); }
++
++static int c_clean_halt(void)
++{
++	small();
++	return insmod(0, 0);
+ }
+ 
+ /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
+@@ -1966,6 +1998,9 @@
+ 	{ "probe_only=1: random readiness EAGAIN propagates without success", c_probe_random },
+ 	{ "probe_only=1: random readiness EINTR propagates without success", c_probe_random_intr },
+ 	{ "probe_only=1: console error propagates without close or success", c_probe_console },
++	{ "mode 2: no native table handoff, 16K VM: stop, return -95 and clean up", c_missing_window_16k },
++	{ "mode 2: no native table handoff, 4K VM: stop, return -95 and clean up", c_missing_window_4k },
++	{ "mode 2: an ordinary guest halt still succeeds and unloads", c_clean_halt },
+ 	{ "mode 2 with the defaults: a bare kernel loads, its threaded fixups applied", c_defaults },
+ 	{ "mode 2, ram_mb=4: the framebuffer is inside the region", c_ram4 },
+ 	{ "mode 2, ram_mb=8 and a 9 MiB RAM disk: the RAM disk is inside the region", c_ramdisk },
